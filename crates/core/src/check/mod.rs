@@ -31,6 +31,9 @@ mod hum;
 pub mod list;
 mod plosive;
 pub mod summary;
+pub mod verify;
+
+pub use verify::{ExportVerification, VerifyError, verify_export, verify_export_with};
 
 use std::f64::consts::PI;
 use std::io;
