@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+whisper = ["wavcraft-core/whisper"]
+
 [dependencies]
 wavcraft-core.workspace = true
 wavcraft-automation.workspace = true

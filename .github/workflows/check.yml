@@ -49,6 +49,7 @@ jobs:
         with:
           cache-bin: false
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p wavcraft-core -p wavcraft --features wavcraft/whisper --all-targets -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -71,3 +72,4 @@ jobs:
         with:
           cache-bin: false
       - run: cargo test --workspace
+      - run: cargo test -p wavcraft-core -p wavcraft --features wavcraft/whisper --lib

@@ -51,7 +51,7 @@ impl TranscriptRun {
                 let mut engine = FakeEngine;
                 transcribe(&s, &mut engine, &c, &mut report).map_err(|e| e.to_string())
             } else {
-                Err("no speech engine available; set WAVCRAFT_FAKE_SPEECH=1".to_string())
+                Err(unavailable_engine_message().to_string())
             };
             let _ = tx.send(out);
             ctx.request_repaint();
@@ -112,6 +112,14 @@ impl TranscriptRun {
                 None
             }
         }
+    }
+}
+
+fn unavailable_engine_message() -> &'static str {
+    if cfg!(feature = "whisper") {
+        "no speech model installed; download a Whisper model to transcribe"
+    } else {
+        "speech transcription is not enabled in this build (rebuild with --features whisper)"
     }
 }
 
@@ -188,5 +196,26 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(run.poll().is_none());
         assert_eq!(run.error(), None);
+    }
+
+    #[test]
+    fn unavailable_message_is_user_facing_and_tracks_whisper_feature() {
+        let dir = TempDir::new("unavail");
+        let state = test_doc(&dir, 5);
+        let mut run = TranscriptRun::default();
+        run.start_with(state, &egui::Context::default(), false);
+        let until = Instant::now() + Duration::from_secs(10);
+        while run.running() {
+            assert!(Instant::now() < until, "run did not settle");
+            let _ = run.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let err = run.error().expect("expected unavailable engine error");
+        assert!(!err.contains("WAVCRAFT_FAKE_SPEECH"), "dev env var leaked into user error: {err}");
+        if cfg!(feature = "whisper") {
+            assert!(err.contains("no speech model"), "unexpected whisper error: {err}");
+        } else {
+            assert!(err.contains("not enabled"), "unexpected non-whisper error: {err}");
+        }
     }
 }
