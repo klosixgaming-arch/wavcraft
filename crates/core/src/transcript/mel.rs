@@ -57,35 +57,66 @@ pub fn windows(doc: &DocState) -> Windows<'_> {
     Windows { doc, resampler, out_total, total, next: 0, failed: false }
 }
 
-impl Windows<'_> {
+impl<'a> Windows<'a> {
     /// How many windows the document makes in all (the ones already taken included).
     pub fn total(&self) -> usize {
         self.total
     }
 
     fn make(&self, index: usize) -> io::Result<Window> {
-        let doc = self.doc;
-        let len = doc.len_frames();
-        let ratio = self.resampler.ratio();
-        let hw = self.resampler.half_width();
         let n0 = index as u64 * WINDOW_SAMPLES as u64;
-        let n_end = (n0 + WINDOW_SAMPLES as u64).min(self.out_total);
         let mut samples = zeroed(WINDOW_SAMPLES)?;
-        if n_end <= n0 {
-            return Ok(Window { index, offset: source_offset(n0, doc.sample_rate()), samples });
-        }
-        // The source frames the kernel touches for outputs n0..n_end.
-        let x_first = n0 as f64 * ratio;
-        let x_last = (n_end - 1) as f64 * ratio;
-        let lo = ((x_first - hw).floor().max(0.0) as u64).min(len);
-        let hi = ((x_last + hw).ceil().max(0.0) as u64).saturating_add(1).min(len);
-        let mono = read_mono(doc, lo, hi)?;
-        for (slot, n) in samples.iter_mut().zip(n0..n_end) {
-            let x = n as f64 * ratio - lo as f64;
-            *slot = self.resampler.sample_with(x, |k| usize::try_from(k).ok().and_then(|i| mono.get(i)).copied().unwrap_or(0.0));
-        }
-        Ok(Window { index, offset: source_offset(n0, doc.sample_rate()), samples })
+        let _ = read_resampled_window(self.doc, &self.resampler, self.out_total, n0, &mut samples)?;
+        Ok(Window { index, offset: source_offset(n0, self.doc.sample_rate()), samples })
     }
+}
+
+/// Resample `doc` to 16 kHz mono on demand for pause-aligned chunking (`L1.20`).
+pub(crate) struct ResampledDoc<'a> {
+    doc: &'a DocState,
+    resampler: Resampler,
+    out_total: u64,
+}
+
+impl<'a> ResampledDoc<'a> {
+    pub(crate) fn new(doc: &'a DocState) -> Self {
+        let resampler = Resampler::new(doc.sample_rate(), SAMPLE_RATE, Quality::High);
+        let out_total = resampler.out_frames(0.0, doc.len_frames() as f64);
+        Self { doc, resampler, out_total }
+    }
+
+    pub(crate) fn out_total(&self) -> u64 {
+        self.out_total
+    }
+
+    /// Fill `samples` with 16 kHz mono starting at 16 kHz sample `start` (zero-padded past EOF).
+    /// Returns the number of valid (in-document) 16 kHz samples written.
+    pub(crate) fn read_window(&self, start: u64, samples: &mut [f32]) -> io::Result<usize> {
+        read_resampled_window(self.doc, &self.resampler, self.out_total, start, samples)
+    }
+}
+
+fn read_resampled_window(doc: &DocState, resampler: &Resampler, out_total: u64, n0: u64, samples: &mut [f32]) -> io::Result<usize> {
+    samples.fill(0.0);
+    let len = doc.len_frames();
+    let cap = samples.len() as u64;
+    let n_end = (n0 + cap).min(out_total);
+    if n_end <= n0 {
+        return Ok(0);
+    }
+    let ratio = resampler.ratio();
+    let hw = resampler.half_width();
+    // The source frames the kernel touches for outputs n0..n_end.
+    let x_first = n0 as f64 * ratio;
+    let x_last = (n_end - 1) as f64 * ratio;
+    let lo = ((x_first - hw).floor().max(0.0) as u64).min(len);
+    let hi = ((x_last + hw).ceil().max(0.0) as u64).saturating_add(1).min(len);
+    let mono = read_mono(doc, lo, hi)?;
+    for (slot, n) in samples.iter_mut().zip(n0..n_end) {
+        let x = n as f64 * ratio - lo as f64;
+        *slot = resampler.sample_with(x, |k| usize::try_from(k).ok().and_then(|i| mono.get(i)).copied().unwrap_or(0.0));
+    }
+    Ok((n_end - n0) as usize)
 }
 
 /// The source frame 16 kHz sample `n` falls on, rounded down.
