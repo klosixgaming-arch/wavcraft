@@ -24,6 +24,7 @@ use crate::Document;
 
 pub mod automation;
 pub mod automation_shape;
+pub mod clip_ops;
 
 pub use soundcraft_model;
 pub mod marker_export;

@@ -80,7 +80,7 @@ use crate::menus::{self, Cmd, Entry, Item, Menu};
 use crate::meters_ui::{self, MetersUi};
 use crate::mixer::MixerModel;
 use crate::mixpaste;
-use crate::multitrack_ui::MtView;
+use crate::multitrack_ui::{MtRequest, MtTool, MtView};
 use crate::player::{Devices, Metronome, OutputChoice, Player};
 use crate::playlist_panel::PlaylistUi;
 use crate::rack_panel::{RackPanel, Request};
@@ -734,6 +734,10 @@ pub struct WaveApp {
     pointer: Option<Readout>,
     renderer: Renderer,
     opening: Option<Opening>,
+    /// A Multitrack mixdown is opening: show it in the Waveform Editor, and (Export Mixdown) open
+    /// the Export dialog on it, as Audition's Mixdown Session to New File and Export Mixdown do.
+    wave_after_open: bool,
+    export_after_open: bool,
     /// Test hook (`HOLD_BUSY`, fake input only): counts as an open or save running until then.
     test_busy_until: Option<Instant>,
     /// Files still to open one after the other (Open with several files chosen, `OPEN_MANY`).
@@ -1174,6 +1178,8 @@ impl WaveApp {
             pointer: None,
             renderer: Renderer::new(&cc.egui_ctx, initial_colours),
             opening: None,
+            wave_after_open: false,
+            export_after_open: false,
             test_busy_until: None,
             open_queue: VecDeque::new(),
             open_failures: Vec::new(),
@@ -2718,7 +2724,19 @@ impl WaveApp {
     /// Multitrack > Mixdown (f111): render the session, or the picked clips, offline through the
     /// mix engine on a worker thread; the result opens like a file does (as a new, unsaved waveform).
     fn start_mixdown(&mut self, selected_only: bool, normalize_db: Option<f32>, ctx: &egui::Context) -> Result<(), String> {
-        let (session, opts) = self.mtv.mixdown_input(selected_only, normalize_db).map_err(|e| e.to_string())?;
+        self.start_mixdown_range(selected_only, None, normalize_db, ctx)
+    }
+
+    /// [`start_mixdown`](Self::start_mixdown) of only `range` (timeline samples) when given.
+    fn start_mixdown_range(
+        &mut self,
+        selected_only: bool,
+        range: Option<(i64, i64)>,
+        normalize_db: Option<f32>,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        let (session, mut opts) = self.mtv.mixdown_input(selected_only, normalize_db).map_err(|e| e.to_string())?;
+        opts.range = range;
         if let Some(old) = self.opening.take() {
             old.cancel.store(true, Ordering::Relaxed);
         }
@@ -2800,10 +2818,30 @@ impl WaveApp {
                 self.spectrum = None;
                 self.edit_picture = Default::default();
                 self.fit_on_next_frame = true;
+                if std::mem::take(&mut self.wave_after_open) {
+                    self.mtv.show = false;
+                    self.cdv.show = false;
+                }
+                if std::mem::take(&mut self.export_after_open) {
+                    self.open_export_dialog();
+                }
             }
-            Err(e) => self.open_failures.push(format!("{}: {e}", path.display())),
+            Err(e) => {
+                self.open_failures.push(format!("{}: {e}", path.display()));
+                (self.wave_after_open, self.export_after_open) = (false, false);
+            }
         }
         self.opening = None;
+    }
+
+    /// What a Multitrack menu asked the app for (a mixdown into a new file, then maybe Export).
+    fn take_mt_request(&mut self, ctx: &egui::Context) {
+        let Some(MtRequest::Mixdown { selected_only, range, export }) = self.mtv.request.take() else { return };
+        let norm = self.mtv.mix_normalize.then_some(-1.0);
+        match self.start_mixdown_range(selected_only, range, norm, ctx) {
+            Ok(()) => (self.wave_after_open, self.export_after_open) = (true, export),
+            Err(e) => self.error = Some(e),
+        }
     }
 
     /// Insert › Audio from File…: pick a file, then [`insert_file`](Self::insert_file).
@@ -4610,6 +4648,7 @@ impl WaveApp {
         }
         self.new_session_dialog(&ctx);
         self.mtv.props_ui(&ctx);
+        self.take_mt_request(&ctx);
         if let Some((track, i)) = self.mtv.edit_request.take() {
             let r = self.edit_clip_source(track, i, &ctx);
             self.report(r);
@@ -4760,9 +4799,21 @@ impl WaveApp {
                 }
             }
             ui.separator();
-            for (tool, label) in labels {
-                if studio_toggle(ui, self.tool == tool, &label, "Select editor tool").clicked() {
-                    self.tool = tool;
+            if self.mtv.show {
+                // The Multitrack Editor's tools, as Audition's: Move (V) and Time Selection (T).
+                if studio_toggle(ui, self.mtv.tool == MtTool::Move, "Move (V)", "Move Tool: drag clips in time and between tracks").clicked() {
+                    self.mtv.tool = MtTool::Move;
+                }
+                if studio_toggle(ui, self.mtv.tool == MtTool::TimeSelection, "Time Selection (T)", "Time Selection Tool: drag to select time")
+                    .clicked()
+                {
+                    self.mtv.tool = MtTool::TimeSelection;
+                }
+            } else {
+                for (tool, label) in labels {
+                    if studio_toggle(ui, self.tool == tool, &label, "Select editor tool").clicked() {
+                        self.tool = tool;
+                    }
                 }
             }
             if self.tool == Tool::Marquee {
@@ -4792,10 +4843,11 @@ impl WaveApp {
                 self.set_metronome(metro);
             }
             ui.separator();
-            if ui.add_enabled(self.editor.is_some(), egui::Button::new("Undo").small()).on_hover_text("Undo (Ctrl+Z)").clicked() {
+            let can_undo = self.editor.is_some() || (self.mtv.show && self.mtv.mt.is_some());
+            if ui.add_enabled(can_undo, egui::Button::new("Undo").small()).on_hover_text("Undo (Ctrl+Z)").clicked() {
                 chosen_action = Some(ActionId::Undo);
             }
-            if ui.add_enabled(self.editor.is_some(), egui::Button::new("Redo").small()).on_hover_text("Redo (Ctrl+Shift+Z)").clicked() {
+            if ui.add_enabled(can_undo, egui::Button::new("Redo").small()).on_hover_text("Redo (Ctrl+Shift+Z)").clicked() {
                 chosen_action = Some(ActionId::Redo);
             }
             let can_save = self.editor.is_some() || (self.mtv.show && self.mtv.mt.is_some());
@@ -6615,6 +6667,11 @@ impl WaveApp {
     /// Run an action from the table on the open file (menu, key or control channel). Returns
     /// whether the document changed.
     fn run_action(&mut self, id: ActionId, ctx: &egui::Context) -> Result<bool, String> {
+        // In the Multitrack Editor, Edit's commands (Undo, Cut, Paste, Delete, Select All…) and the
+        // Time Selection tool act on the session, not on the file in the Waveform Editor.
+        if self.mtv.show && self.mtv.mt.is_some() && self.mtv.run_action(id, self.doc.as_ref()) {
+            return Ok(false);
+        }
         if id == ActionId::TranscriptRun {
             let Some(state) = self.editor.as_ref().map(|e| e.history.current().clone()) else { return Err("no file is open".to_string()) };
             self.transcript_run.start(state, ctx);
@@ -13053,6 +13110,15 @@ impl WaveApp {
     fn tools_bar(&mut self, ui: &mut egui::Ui) {
         let labels = tool_labels(&self.keymap, cfg!(target_os = "macos"));
         ui.horizontal(|ui| {
+            if self.mtv.show {
+                if ui.selectable_label(self.mtv.tool == MtTool::Move, "Move (V)").clicked() {
+                    self.mtv.tool = MtTool::Move;
+                }
+                if ui.selectable_label(self.mtv.tool == MtTool::TimeSelection, "Time Selection (T)").clicked() {
+                    self.mtv.tool = MtTool::TimeSelection;
+                }
+                return;
+            }
             for (tool, label) in labels {
                 if ui.selectable_label(self.tool == tool, label).clicked() {
                     self.tool = tool;
@@ -14632,6 +14698,7 @@ impl eframe::App for WaveApp {
             }
             self.new_session_dialog(&ctx);
             self.mtv.props_ui(&ctx);
+            self.take_mt_request(&ctx);
             if let Some((track, i)) = self.mtv.edit_request.take() {
                 let r = self.edit_clip_source(track, i, &ctx);
                 self.report(r);

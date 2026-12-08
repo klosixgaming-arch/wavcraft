@@ -15,13 +15,15 @@
 //!
 //! | Pointer over   | Wheel          | Shift+wheel | Ctrl+wheel                | Alt+wheel          |
 //! |----------------|----------------|-------------|---------------------------|--------------------|
-//! | track lanes    | scroll tracks  | scroll time | zoom time                 | all track heights  |
-//! | track headers  | scroll tracks  | scroll time | that track's height       | all track heights  |
+//! | track lanes    | scroll tracks  | scroll time | zoom time                 | zoom track heights |
+//! | track headers  | zoom track heights | scroll time | zoom time             | zoom track heights |
 //! | time ruler, zoom navigator | zoom time | scroll time | zoom time         | zoom time          |
 //!
-//! Time zoom is around the pointer (the navigator: around the middle of the view). Wheel up
-//! (away from you) zooms in, scrolls up, or makes the scale more logarithmic. Sideways scrolling
-//! (a tilt wheel or a trackpad) always scrolls time.
+//! Time zoom is around the pointer (the navigator: around the middle of the view); so is the
+//! track-height zoom, which makes every track taller or shorter by the same 4/3 a notch (measured
+//! over Audition's track headers, 2026-12-08). Wheel up (away from you) zooms in, scrolls up, or
+//! makes the scale more logarithmic. Sideways scrolling (a tilt wheel or a trackpad) always
+//! scrolls time.
 
 /// Where the pointer is when the wheel turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +61,8 @@ pub enum WheelAction {
     FreqScale(f32),
     /// Scroll the track list by this many pixels (positive: down, later tracks).
     ScrollTracks(f32),
-    /// Grow every track by this many pixels (negative: shrink).
+    /// Multiply every track's height by this (above 1: taller).
     AllTrackHeights(f32),
-    /// Grow the track under the pointer by this many pixels (negative: shrink).
-    TrackHeight(f32),
     None,
 }
 
@@ -76,8 +76,8 @@ pub const NOTCH_VERTICAL_ZOOM: f32 = 1.25;
 pub const NOTCH_SCROLL_SHARE: f32 = 0.1;
 /// One notch of track-list scrolling, in pixels.
 pub const NOTCH_TRACK_SCROLL_PX: f32 = 48.0;
-/// One notch of track height, in pixels.
-pub const NOTCH_TRACK_HEIGHT_PX: f32 = 16.0;
+/// One notch of track-height zoom.
+pub const NOTCH_TRACK_ZOOM: f32 = 4.0 / 3.0;
 
 /// The time zoom of one notch for a Zoom In / Out factor preference (non-numbers and values at or
 /// below 1 are taken as the default 2).
@@ -101,6 +101,7 @@ pub fn action(zone: WheelZone, mods: WheelMods, notches: f32, sideways: f32, zoo
     let zoom_time = WheelAction::ZoomTime(notch_zoom(zoom_factor).powf(f64::from(n)));
     let scroll_time = WheelAction::ScrollTime(-n * NOTCH_SCROLL_SHARE);
     let vertical = NOTCH_VERTICAL_ZOOM.powf(n);
+    let heights = WheelAction::AllTrackHeights(NOTCH_TRACK_ZOOM.powf(n));
     match zone {
         WheelZone::Waveform | WheelZone::Spectral | WheelZone::TimeRuler | WheelZone::Navigator if mods.shift => scroll_time,
         WheelZone::Waveform if mods.alt && !mods.ctrl => WheelAction::ZoomAmplitude(vertical),
@@ -110,10 +111,10 @@ pub fn action(zone: WheelZone, mods: WheelMods, notches: f32, sideways: f32, zoo
         WheelZone::FreqRuler if mods.shift => WheelAction::FreqScale(n),
         WheelZone::FreqRuler => WheelAction::ZoomFrequency(vertical),
         WheelZone::TrackLanes | WheelZone::TrackHeaders if mods.shift => scroll_time,
-        WheelZone::TrackLanes | WheelZone::TrackHeaders if mods.alt => WheelAction::AllTrackHeights(n * NOTCH_TRACK_HEIGHT_PX),
-        WheelZone::TrackHeaders if mods.ctrl => WheelAction::TrackHeight(n * NOTCH_TRACK_HEIGHT_PX),
-        WheelZone::TrackLanes if mods.ctrl => zoom_time,
-        WheelZone::TrackLanes | WheelZone::TrackHeaders => WheelAction::ScrollTracks(-n * NOTCH_TRACK_SCROLL_PX),
+        WheelZone::TrackLanes | WheelZone::TrackHeaders if mods.ctrl => zoom_time,
+        WheelZone::TrackLanes | WheelZone::TrackHeaders if mods.alt => heights,
+        WheelZone::TrackHeaders => heights,
+        WheelZone::TrackLanes => WheelAction::ScrollTracks(-n * NOTCH_TRACK_SCROLL_PX),
     }
 }
 
@@ -191,11 +192,14 @@ mod tests {
     #[test]
     fn the_multitrack_editor_follows_the_table() {
         assert_eq!(action(WheelZone::TrackLanes, NONE, -1.0, 0.0, 2.0), WheelAction::ScrollTracks(NOTCH_TRACK_SCROLL_PX));
-        assert_eq!(action(WheelZone::TrackHeaders, NONE, 1.0, 0.0, 2.0), WheelAction::ScrollTracks(-NOTCH_TRACK_SCROLL_PX));
-        assert!(zoom(action(WheelZone::TrackLanes, CTRL, 1.0, 0.0, 2.0)) > 1.0);
-        assert_eq!(action(WheelZone::TrackHeaders, CTRL, 1.0, 0.0, 2.0), WheelAction::TrackHeight(NOTCH_TRACK_HEIGHT_PX));
-        assert_eq!(action(WheelZone::TrackLanes, ALT, -1.0, 0.0, 2.0), WheelAction::AllTrackHeights(-NOTCH_TRACK_HEIGHT_PX));
-        assert_eq!(action(WheelZone::TrackLanes, SHIFT, -1.0, 0.0, 2.0), WheelAction::ScrollTime(NOTCH_SCROLL_SHARE));
+        // Over the headers the plain wheel zooms every track's height (down: shorter).
+        assert_eq!(action(WheelZone::TrackHeaders, NONE, 1.0, 0.0, 2.0), WheelAction::AllTrackHeights(NOTCH_TRACK_ZOOM));
+        assert_eq!(action(WheelZone::TrackHeaders, NONE, -1.0, 0.0, 2.0), WheelAction::AllTrackHeights(1.0 / NOTCH_TRACK_ZOOM));
+        for zone in [WheelZone::TrackLanes, WheelZone::TrackHeaders] {
+            assert!(zoom(action(zone, CTRL, 1.0, 0.0, 2.0)) > 1.0, "{zone:?}");
+            assert_eq!(action(zone, ALT, 1.0, 0.0, 2.0), WheelAction::AllTrackHeights(NOTCH_TRACK_ZOOM), "{zone:?}");
+            assert_eq!(action(zone, SHIFT, -1.0, 0.0, 2.0), WheelAction::ScrollTime(NOTCH_SCROLL_SHARE), "{zone:?}");
+        }
     }
 
     #[test]

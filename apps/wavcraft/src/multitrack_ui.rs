@@ -9,6 +9,10 @@ use std::sync::Arc;
 
 use crate::wheel;
 use egui::{Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+
+mod menu;
+use menu::MtCmd;
+pub use menu::MtRequest;
 use soundcraft_playback::Player as DevicePlayer;
 use wavcraft_core::Document;
 use wavcraft_core::mtplay::{PlaybackSession, SilentPlayer};
@@ -22,10 +26,36 @@ use wavcraft_core::{session_file, sesx};
 
 const HEADER_W: f32 = 240.0;
 const ROW_H: f32 = 96.0;
-const MIN_ROW_H: f32 = 64.0;
-const MAX_ROW_H: f32 = 240.0;
+/// The shortest a track gets: one row of header (name, M, S, R), as Audition's smallest.
+const MIN_ROW_H: f32 = 40.0;
+const MAX_ROW_H: f32 = 480.0;
+/// The height of one row of track-header controls, spacing included.
+const HEADER_ROW_H: f32 = 22.0;
 const RULER_H: f32 = 22.0;
 const PEAK_BINS_PER_SEC: f32 = 250.0;
+
+/// The Multitrack Editor's tool, as Audition's toolbar: the Move tool (V, the default) drags
+/// clips anywhere on them; the Time Selection tool (T) drags out a time selection, and moves a
+/// clip only by its title bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MtTool {
+    #[default]
+    Move,
+    TimeSelection,
+}
+
+/// A clip being dragged with the Move tool.
+#[derive(Clone, Debug)]
+struct ClipDrag {
+    /// The clip under the pointer when the drag began, and its track then.
+    clip: ClipId,
+    track: TrackId,
+    /// Where the press was (the clips follow the pointer from there).
+    press: egui::Pos2,
+    /// Every clip that moves (its group too, unless groups are suspended), with its track and
+    /// start when the drag began.
+    moving: Vec<(ClipId, TrackId, i64)>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum HeaderTab {
@@ -288,8 +318,8 @@ pub struct MtView {
     session_gen: u64,
     /// Cached per-source amplitude peak envelopes for drawing waveforms inside multitrack clips.
     peak_cache: HashMap<SourceId, SourcePeaks>,
-    /// Active horizontal clip drag: (track, clip, original start sample, press x).
-    clip_drag: Option<(TrackId, ClipId, i64, f32)>,
+    /// The clip drag in progress (Move tool: left, right and onto other tracks).
+    clip_drag: Option<ClipDrag>,
     /// Active clip edge trim: (track, clip, is_start_edge, original edge sample, press x).
     clip_trim: Option<(TrackId, ClipId, bool, i64, f32)>,
     /// Horizontal scroll offset of the timeline scroll area (pixels), synced with the overview navigator.
@@ -313,8 +343,23 @@ pub struct MtView {
     /// Last frame's time ruler and overview navigator rects, for the wheel zones.
     last_ruler_rect: Option<Rect>,
     last_nav_rect: Option<Rect>,
-    /// A time selection being dragged in a track lane: the time it started at.
+    /// A time selection being dragged in a track lane (Time Selection tool): the time it started at.
     lane_drag: Option<f64>,
+    /// The Multitrack tool (Move or Time Selection).
+    pub tool: MtTool,
+    /// Undo and redo: the session before each edit, and which session they belong to.
+    undo: Vec<wavcraft_core::multitrack::soundcraft_model::Session>,
+    redo: Vec<wavcraft_core::multitrack::soundcraft_model::Session>,
+    undo_gen: u64,
+    /// Clips copied with Copy or Cut.
+    clipboard: wavcraft_core::multitrack::clip_ops::ClipboardClips,
+    /// Groups > Suspend Groups: grouped clips move one by one.
+    suspend_groups: bool,
+    /// The Session Properties and Add Tracks dialogs, while open.
+    session_props: Option<menu::SessionPropsForm>,
+    add_tracks: Option<menu::AddTracksForm>,
+    /// What the app must do for a menu command (a mixdown); it takes it each frame.
+    pub request: Option<MtRequest>,
 }
 
 impl Default for MtView {
@@ -359,6 +404,15 @@ impl Default for MtView {
             last_ruler_rect: None,
             last_nav_rect: None,
             lane_drag: None,
+            tool: MtTool::Move,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            undo_gen: 0,
+            clipboard: Vec::new(),
+            suspend_groups: false,
+            session_props: None,
+            add_tracks: None,
+            request: None,
         }
     }
 }
@@ -380,7 +434,7 @@ impl MtView {
         if selected_only && self.sel_clips.is_empty() {
             return Err(MtError("no clips are selected: click clips in the Multitrack editor first".into()));
         }
-        Ok((mt.session.clone(), wavcraft_core::mixdown::MixdownOptions { only_clips, normalize_db }))
+        Ok((mt.session.clone(), wavcraft_core::mixdown::MixdownOptions { only_clips, normalize_db, range: None }))
     }
 
     /// Open the New Multitrack Session dialog (as Audition's: the name starts empty, OK waits for one,
@@ -723,8 +777,10 @@ impl MtView {
             wheel::WheelZone::TimeRuler
         } else if let Some((_, _, lane)) = row {
             if lane.contains(pointer) { wheel::WheelZone::TrackLanes } else { wheel::WheelZone::TrackHeaders }
-        } else if self.last_canvas_rect.is_some_and(|r| r.contains(pointer)) {
-            wheel::WheelZone::TrackLanes
+        } else if let Some(canvas) = self.last_canvas_rect.filter(|r| r.contains(pointer)) {
+            // A bus or the master row, or below the last track: the header column is the left one.
+            let header_right = self.last_rows.first().map_or(canvas.left() + HEADER_W, |(_, r, _)| r.left() + HEADER_W);
+            if pointer.x < header_right { wheel::WheelZone::TrackHeaders } else { wheel::WheelZone::TrackLanes }
         } else {
             return;
         };
@@ -745,16 +801,22 @@ impl MtView {
                 self.scroll_x = (self.scroll_x + share * self.last_lane_width.max(1.0)).max(0.0);
             }
             wheel::WheelAction::ScrollTracks(px) => self.scroll_y = (self.scroll_y + px).max(0.0),
-            wheel::WheelAction::AllTrackHeights(px) => {
-                for id in self.mt.as_ref().map(Multitrack::track_ids).unwrap_or_default() {
-                    let h = self.track_heights.get(&id).copied().unwrap_or(ROW_H);
-                    self.track_heights.insert(id, (h + px).clamp(MIN_ROW_H, MAX_ROW_H));
+            wheel::WheelAction::AllTrackHeights(f) => {
+                // Every track by the same factor, keeping the point under the pointer where it is.
+                let mut ids = self.mt.as_ref().map(Multitrack::track_ids).unwrap_or_default();
+                ids.extend(self.mt.as_ref().map(Multitrack::bus_track_ids).unwrap_or_default());
+                let (mut before, mut after) = (0.0_f32, 0.0_f32);
+                for id in ids {
+                    let h = self.track_heights.get(&id).copied().unwrap_or(ROW_H).clamp(MIN_ROW_H, MAX_ROW_H);
+                    let next = (h * f).clamp(MIN_ROW_H, MAX_ROW_H);
+                    self.track_heights.insert(id, next);
+                    (before, after) = (before + h, after + next);
                 }
-            }
-            wheel::WheelAction::TrackHeight(px) => {
-                if let Some((id, _, _)) = row {
-                    let h = self.track_heights.get(&id).copied().unwrap_or(ROW_H);
-                    self.track_heights.insert(id, (h + px).clamp(MIN_ROW_H, MAX_ROW_H));
+                if before > 0.0 {
+                    let ratio = after / before;
+                    let top = self.last_canvas_rect.map_or(pointer.y, |r| r.top());
+                    let tracks_y = (pointer.y - top + self.scroll_y - RULER_H).max(0.0);
+                    self.scroll_y = (RULER_H + tracks_y * ratio - (pointer.y - top)).max(0.0);
                 }
             }
             _ => {}
@@ -979,10 +1041,34 @@ impl MtView {
 
         let total_secs = self.mt.as_ref().map_or(60.0, |mt| (mt.end_seconds() + 30.0).max(120.0));
         self.draw_navigator(ui, total_secs);
-        // The wheel, after Audition (core `wheel` has the table): over the tracks it scrolls the track
-        // list, Shift+wheel scrolls time, Ctrl+wheel zooms time (over a header: that track's height),
-        // Alt+wheel sets every track's height; over the ruler or the navigator it zooms time.
+        // The wheel, after Audition (`wheel` has the table): over the lanes it scrolls the track list,
+        // over the headers (or with Alt) it zooms every track's height, Shift+wheel scrolls time and
+        // Ctrl+wheel zooms time; over the ruler or the navigator it zooms time.
         self.handle_wheel(ui);
+        let ctx = ui.ctx().clone();
+        self.menu_dialogs(&ctx);
+        // A command from a right-click menu or a Multitrack shortcut, run once the frame lets go of
+        // the session.
+        let mut pending: Option<MtCmd> = None;
+        if !ctx.egui_wants_keyboard_input() {
+            let (move_tool, split, ripple) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::V) && i.modifiers.is_none(),
+                    i.key_pressed(egui::Key::K) && i.modifiers.command_only(),
+                    i.key_pressed(egui::Key::Backspace) && i.modifiers.shift_only(),
+                )
+            });
+            if move_tool {
+                self.tool = MtTool::Move;
+            }
+            if split {
+                pending = Some(MtCmd::Split);
+            }
+            if ripple {
+                pending = Some(MtCmd::RippleClips);
+            }
+        }
+        let menu_state = self.menu_state(doc);
 
         let Some(mt) = &mut self.mt else { return };
         let mut failure: Option<String> = None;
@@ -1136,12 +1222,10 @@ impl MtView {
         let buses: Vec<(BusId, String)> = mt.session.busses.iter().map(|b| (b.id, b.name.clone())).collect();
         let width = (total_secs as f32 * self.px_per_sec).max(avail_lane_w);
         let mut remove = None;
-        let mut delete_clip: Option<(TrackId, ClipId)> = None;
-        let mut split_clip_at: Option<(TrackId, ClipId, i64)> = None;
-        let mut toggle_clip_mute: Option<(TrackId, ClipId)> = None;
-        let mut toggle_clip_lock: Option<(TrackId, ClipId)> = None;
+        // A Move-tool drag that began on a clip this frame: the clip, its track and the press.
+        let mut drag_begin: Option<(ClipId, TrackId, egui::Pos2)> = None;
+        let mut trim_ended = false;
         let mut route_track: Option<(TrackId, Option<BusId>)> = None;
-        let mut move_clip_to: Option<(TrackId, ClipId, i64)> = None;
         let mut trim_clip_to: Option<(TrackId, ClipId, bool, i64)> = None;
         self.last_rows.clear();
         self.last_canvas_rect = Some(ui.available_rect_before_wrap());
@@ -1167,14 +1251,20 @@ impl MtView {
                 egui::FontId::proportional(11.0),
                 theme::pal().text_dim,
             );
-            // Click sets the playhead; a drag makes the time selection.
+            // Click sets the playhead. A drag scrubs the playhead with the Move tool (as Audition's ruler
+            // does) and makes the time selection with the Time Selection tool.
             let time_at = |x: f32| f64::from(((x - rr.left() - HEADER_W) / self.px_per_sec).max(0.0));
             if let Some(p) = ruler_resp.interact_pointer_pos().filter(|p| p.x >= rr.left() + HEADER_W) {
                 if ruler_resp.drag_started() {
                     self.ruler_drag = Some(time_at(p.x));
                 }
                 if let (true, Some(a)) = (ruler_resp.dragged(), self.ruler_drag) {
-                    let _ = mt.set_selection(a, time_at(p.x));
+                    if self.tool == MtTool::Move {
+                        let t = time_at(p.x);
+                        let _ = (mt.set_playhead(t), mt.set_selection(t, t));
+                    } else {
+                        let _ = mt.set_selection(a, time_at(p.x));
+                    }
                 }
                 if ruler_resp.clicked() {
                     let t = time_at(p.x);
@@ -1329,129 +1419,137 @@ impl MtView {
                         }
                     });
                 });
-                h.horizontal(|ui| {
-                    ui.weak("Vol");
-                    let vol_dv = ui
-                        .add(egui::DragValue::new(&mut vol).speed(0.2).range(-60.0..=12.0).fixed_decimals(1).suffix(" dB"))
-                        .on_hover_text("Track volume (drag to change; double-click to reset to 0 dB)");
-                    if vol_dv.double_clicked() {
-                        vol = 0.0;
-                    }
-                    let pan_text = if pan.abs() < 0.01 {
-                        "C".to_string()
-                    } else if pan < 0.0 {
-                        format!("L{:.0}", -pan * 100.0)
-                    } else {
-                        format!("R{:.0}", pan * 100.0)
-                    };
-                    ui.weak("Pan");
-                    let pan_dv = ui
-                        .add(egui::DragValue::new(&mut pan).speed(0.02).range(-1.0..=1.0).custom_formatter(|_, _| pan_text.clone()))
-                        .on_hover_text("Track pan (-100% L to +100% R; double-click to center)");
-                    if pan_dv.changed() {
-                        pan_changed = true;
-                    }
-                    if pan_dv.double_clicked() {
-                        pan = 0.0;
-                        pan_changed = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("...", |ui| {
-                            if ui.button("Rename Track").clicked() {
-                                self.rename = Some((id, name.clone()));
-                                ui.close();
-                            }
-                            if ui.button("Reset Track Height").clicked() {
-                                self.track_heights.remove(&id);
-                                ui.close();
-                            }
-                            if ui.button("Remove Track").clicked() {
-                                remove = Some(id);
-                                ui.close();
-                            }
-                        });
-                        let short_fmt = match chans {
-                            1 => "Mo",
-                            2 => "St",
-                            _ => fmt_label,
+                // As in Audition, a shorter track shows fewer rows of its header: at the smallest, only
+                // the name and M, S, R.
+                let header_rows = ((row_h - 8.0 + 3.0) / HEADER_ROW_H).floor() as usize;
+                if header_rows >= 2 {
+                    h.horizontal(|ui| {
+                        ui.weak("Vol");
+                        let vol_dv = ui
+                            .add(egui::DragValue::new(&mut vol).speed(0.2).range(-60.0..=12.0).fixed_decimals(1).suffix(" dB"))
+                            .on_hover_text("Track volume (drag to change; double-click to reset to 0 dB)");
+                        if vol_dv.double_clicked() {
+                            vol = 0.0;
+                        }
+                        let pan_text = if pan.abs() < 0.01 {
+                            "C".to_string()
+                        } else if pan < 0.0 {
+                            format!("L{:.0}", -pan * 100.0)
+                        } else {
+                            format!("R{:.0}", pan * 100.0)
                         };
-                        ui.weak(short_fmt).on_hover_text(format!("{fmt_label} ({chans} channel(s))"));
+                        ui.weak("Pan");
+                        let pan_dv = ui
+                            .add(egui::DragValue::new(&mut pan).speed(0.02).range(-1.0..=1.0).custom_formatter(|_, _| pan_text.clone()))
+                            .on_hover_text("Track pan (-100% L to +100% R; double-click to center)");
+                        if pan_dv.changed() {
+                            pan_changed = true;
+                        }
+                        if pan_dv.double_clicked() {
+                            pan = 0.0;
+                            pan_changed = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.menu_button("...", |ui| {
+                                if ui.button("Rename Track").clicked() {
+                                    self.rename = Some((id, name.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Reset Track Height").clicked() {
+                                    self.track_heights.remove(&id);
+                                    ui.close();
+                                }
+                                if ui.button("Remove Track").clicked() {
+                                    remove = Some(id);
+                                    ui.close();
+                                }
+                            });
+                            let short_fmt = match chans {
+                                1 => "Mo",
+                                2 => "St",
+                                _ => fmt_label,
+                            };
+                            ui.weak(short_fmt).on_hover_text(format!("{fmt_label} ({chans} channel(s))"));
+                        });
                     });
-                });
-                match self.header_tab {
-                    HeaderTab::Io => {
-                        h.horizontal(|ui| {
-                            ui.weak("In:");
-                            if is_bus {
-                                ui.label(egui::RichText::new("Bus").small().color(theme::pal().text_dim));
-                            } else {
-                                let in_label = if arm { format!("Ch {}", self.arm_input) } else { "None".to_string() };
-                                ui.menu_button(in_label, |ui| {
-                                    if ui.selectable_label(!arm, "None").clicked() {
-                                        arm = false;
+                }
+                if header_rows >= 3 {
+                    match self.header_tab {
+                        HeaderTab::Io => {
+                            h.horizontal(|ui| {
+                                ui.weak("In:");
+                                if is_bus {
+                                    ui.label(egui::RichText::new("Bus").small().color(theme::pal().text_dim));
+                                } else {
+                                    let in_label = if arm { format!("Ch {}", self.arm_input) } else { "None".to_string() };
+                                    ui.menu_button(in_label, |ui| {
+                                        if ui.selectable_label(!arm, "None").clicked() {
+                                            arm = false;
+                                            ui.close();
+                                        }
+                                        for ch_i in 1..=FAKE_CHANNELS {
+                                            if ui.selectable_label(arm && self.arm_input == ch_i, format!("Input Ch {ch_i}")).clicked() {
+                                                self.arm_input = ch_i;
+                                                arm = true;
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.weak("Out:");
+                                let out_label = match cur_out {
+                                    Route::Bus(bid) => buses.iter().find(|(b, _)| *b == bid).map_or("Bus", |(_, n)| n.as_str()),
+                                    _ => "Mix",
+                                };
+                                ui.menu_button(out_label, |ui| {
+                                    if ui.selectable_label(cur_out == Route::Main, "Mix (Master)").clicked() {
+                                        route_track = Some((id, None));
                                         ui.close();
                                     }
-                                    for ch_i in 1..=FAKE_CHANNELS {
-                                        if ui.selectable_label(arm && self.arm_input == ch_i, format!("Input Ch {ch_i}")).clicked() {
-                                            self.arm_input = ch_i;
-                                            arm = true;
+                                    for (bid, bname) in &buses {
+                                        if cur_in_bus == Some(*bid) {
+                                            continue;
+                                        }
+                                        if ui.selectable_label(cur_out == Route::Bus(*bid), format!("Bus: {bname}")).clicked() {
+                                            route_track = Some((id, Some(*bid)));
                                             ui.close();
                                         }
                                     }
                                 });
-                            }
-                            ui.weak("Out:");
-                            let out_label = match cur_out {
-                                Route::Bus(bid) => buses.iter().find(|(b, _)| *b == bid).map_or("Bus", |(_, n)| n.as_str()),
-                                _ => "Mix",
-                            };
-                            ui.menu_button(out_label, |ui| {
-                                if ui.selectable_label(cur_out == Route::Main, "Mix (Master)").clicked() {
-                                    route_track = Some((id, None));
-                                    ui.close();
-                                }
-                                for (bid, bname) in &buses {
-                                    if cur_in_bus == Some(*bid) {
-                                        continue;
-                                    }
-                                    if ui.selectable_label(cur_out == Route::Bus(*bid), format!("Bus: {bname}")).clicked() {
-                                        route_track = Some((id, Some(*bid)));
-                                        ui.close();
-                                    }
-                                }
                             });
-                        });
-                    }
-                    HeaderTab::Fx => {
-                        h.horizontal(|ui| {
-                            let fx_on = !mute;
-                            let fx_badge = egui::Button::new(egui::RichText::new("fx").small().color(if fx_on {
-                                theme::pal().white
-                            } else {
-                                theme::pal().text_dim
-                            }))
-                            .fill(if fx_on { theme::pal().ok } else { theme::pal().button_off });
-                            let _ = ui.add_sized([22.0, 16.0], fx_badge).on_hover_text("Use Effects Rack in the left sidebar to configure effects");
-                            if is_bus {
-                                ui.weak("Bus track");
-                            } else {
-                                let clip_n = clips.len();
-                                ui.weak(if clip_n == 1 { "1 clip".to_string() } else { format!("{clip_n} clips") });
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let mut shown = self.lanes.contains_key(&id);
-                                if ui.toggle_value(&mut shown, "Read").on_hover_text("Show volume/pan automation lane").changed() {
-                                    if shown {
-                                        self.lanes.insert(id, AutoParam::Volume);
-                                    } else {
-                                        self.lanes.remove(&id);
-                                    }
+                        }
+                        HeaderTab::Fx => {
+                            h.horizontal(|ui| {
+                                let fx_on = !mute;
+                                let fx_badge = egui::Button::new(egui::RichText::new("fx").small().color(if fx_on {
+                                    theme::pal().white
+                                } else {
+                                    theme::pal().text_dim
+                                }))
+                                .fill(if fx_on { theme::pal().ok } else { theme::pal().button_off });
+                                let _ =
+                                    ui.add_sized([22.0, 16.0], fx_badge).on_hover_text("Use Effects Rack in the left sidebar to configure effects");
+                                if is_bus {
+                                    ui.weak("Bus track");
+                                } else {
+                                    let clip_n = clips.len();
+                                    ui.weak(if clip_n == 1 { "1 clip".to_string() } else { format!("{clip_n} clips") });
                                 }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let mut shown = self.lanes.contains_key(&id);
+                                    if ui.toggle_value(&mut shown, "Read").on_hover_text("Show volume/pan automation lane").changed() {
+                                        if shown {
+                                            self.lanes.insert(id, AutoParam::Volume);
+                                        } else {
+                                            self.lanes.remove(&id);
+                                        }
+                                    }
+                                });
                             });
-                        });
+                        }
                     }
                 }
-                if self.header_tab == HeaderTab::Io && row_h >= 84.0 {
+                if self.header_tab == HeaderTab::Io && header_rows >= 4 {
                     h.horizontal(|ui| {
                         let mut shown = self.lanes.contains_key(&id);
                         if ui.toggle_value(&mut shown, "Read").on_hover_text("Show volume/pan automation lane").changed() {
@@ -1489,19 +1587,32 @@ impl MtView {
                 }
 
                 // Timeline lane: subtle gridlines, selection tint, dark-tinted clips with waveforms, and playhead.
-                // As with Audition's Time Selection tool: a click puts the playhead there, a drag across the
-                // lane (or a clip's body) selects that time; clips move by their title bar.
+                // With the Move tool (Audition's default in Multitrack) a click or drag on an empty stretch of
+                // a lane selects the track and lets go of the clips; with the Time Selection tool a click puts
+                // the playhead there and a drag across the lane (or a clip's body) selects that time.
                 let lane_resp = ui.interact(lane, ui.id().with(("lane", id.0)), Sense::click_and_drag());
                 let sec_at = |x: f32, pps: f32| (f64::from(x - lane.left()) / f64::from(pps.max(1.0))).max(0.0);
+                let time_tool = self.tool == MtTool::TimeSelection;
+                if (lane_resp.clicked() || lane_resp.drag_started() || lane_resp.secondary_clicked()) && !time_tool {
+                    self.selected = Some(id);
+                    if !lane_resp.secondary_clicked() && !ui.input(|i| i.modifiers.shift || i.modifiers.command) {
+                        self.sel_clip = None;
+                        self.sel_clips.clear();
+                    }
+                }
                 if lane_resp.clicked()
+                    && time_tool
                     && let Some(pp) = lane_resp.interact_pointer_pos()
                 {
                     let sec = sec_at(pp.x, self.px_per_sec);
                     self.selected = Some(id);
+                    // Only a clip the view draws (the type filter) can be picked (#981).
                     self.sel_clip = mt.visible_clip_at(id, sec).map(|c| (id, c));
+                    self.sel_clips = self.sel_clip.map(|(_, c)| c).into_iter().collect();
                     let _ = (mt.set_playhead(sec), mt.set_selection(sec, sec));
                 }
                 if lane_resp.drag_started()
+                    && time_tool
                     && let Some(origin) = ui.input(|i| i.pointer.press_origin()).or_else(|| lane_resp.interact_pointer_pos())
                 {
                     self.selected = Some(id);
@@ -1516,6 +1627,11 @@ impl MtView {
                 if lane_resp.drag_stopped() {
                     self.lane_drag = None;
                 }
+                lane_resp.context_menu(|ui| {
+                    if let Some(c) = menu::lane_menu(ui, &menu_state) {
+                        pending = Some(c);
+                    }
+                });
                 let rate = f64::from(mt.rate().max(1));
                 let p = ui.painter_at(lane);
                 for &tx in &tick_xs {
@@ -1643,11 +1759,13 @@ impl MtView {
                         if lresp.drag_started()
                             && let Some(pos) = lresp.interact_pointer_pos()
                         {
+                            menu::push_undo(&mut self.undo, &mut self.redo, &mut self.undo_gen, self.session_gen, &mt.session);
                             self.clip_trim = Some((id, c.id, true, c.start, pos.x));
                         }
                         if rresp.drag_started()
                             && let Some(pos) = rresp.interact_pointer_pos()
                         {
+                            menu::push_undo(&mut self.undo, &mut self.redo, &mut self.undo_gen, self.session_gen, &mt.session);
                             self.clip_trim = Some((id, c.id, false, c.end(), pos.x));
                         }
                         if (lresp.dragged() || rresp.dragged())
@@ -1663,23 +1781,34 @@ impl MtView {
                         }
                         if lresp.drag_stopped() || rresp.drag_stopped() {
                             self.clip_trim = None;
+                            trim_ended = true;
                         }
                     }
-                    // As in Audition: the title bar moves the clip and the body selects time (the lane takes
-                    // that drag); the trim handles keep the outer few pixels of each edge.
+                    // The Move tool drags a clip by any part of it: left and right in time, and up or down onto
+                    // another track (Audition's default tool in Multitrack). The Time Selection tool moves a clip
+                    // by its title bar only, and a drag on its body selects time (the lane takes that drag). The
+                    // trim handles keep the outer few pixels of each edge.
                     let inner = if !c.time_locked && cr.width() > 18.0 { cr.shrink2(vec2(edge_w, 0.0)) } else { cr };
                     let title_move = Rect::from_min_max(pos2(inner.left(), title_bar.top()), pos2(inner.right(), title_bar.bottom()));
-                    let title_resp = ui.interact(title_move, ui.id().with(("clip", id.0, c.id.0)), Sense::click_and_drag()).on_hover_text(format!(
-                        "{} (drag the title bar to move, drag the body to select time, drag edges to trim, double-click for Waveform)",
-                        c.name
-                    ));
                     let body_area = Rect::from_min_max(pos2(inner.left(), title_bar.bottom()), pos2(inner.right(), cr.bottom()));
-                    let body_resp = ui.interact(body_area, ui.id().with(("clip-body", id.0, c.id.0)), Sense::click());
-                    let cresp = title_resp.union(body_resp);
+                    let hover = if time_tool {
+                        "drag the title bar to move, drag the body to select time, drag edges to trim, double-click for Waveform"
+                    } else {
+                        "drag to move (left, right, or to another track), drag edges to trim, double-click for Waveform"
+                    };
+                    let move_rect = if time_tool { title_move } else { inner };
+                    let move_resp = ui
+                        .interact(move_rect, ui.id().with(("clip", c.id.0)), Sense::click_and_drag())
+                        .on_hover_text(format!("{} ({hover})", c.name));
+                    let cresp = if time_tool {
+                        move_resp.union(ui.interact(body_area, ui.id().with(("clip-body", c.id.0)), Sense::click()))
+                    } else {
+                        move_resp
+                    };
                     if cresp.clicked() {
                         self.selected = Some(id);
                         self.sel_clip = Some((id, c.id));
-                        if let Some(pp) = cresp.interact_pointer_pos() {
+                        if time_tool && let Some(pp) = cresp.interact_pointer_pos() {
                             let sec = sec_at(pp.x, self.px_per_sec);
                             let _ = (mt.set_playhead(sec), mt.set_selection(sec, sec));
                         }
@@ -1692,71 +1821,32 @@ impl MtView {
                             _ => self.sel_clips = vec![c.id],
                         }
                     }
+                    // A right-click selects the clip first (keeping a selection it is part of).
+                    if cresp.secondary_clicked() {
+                        self.selected = Some(id);
+                        self.sel_clip = Some((id, c.id));
+                        if !self.sel_clips.contains(&c.id) {
+                            self.sel_clips = vec![c.id];
+                        }
+                    }
                     if !trimming
-                        && !c.time_locked
                         && cresp.drag_started()
-                        && let Some(pos) = cresp.interact_pointer_pos()
+                        && let Some(press) = ui.input(|i| i.pointer.press_origin()).or_else(|| cresp.interact_pointer_pos())
                     {
                         self.selected = Some(id);
                         self.sel_clip = Some((id, c.id));
-                        self.clip_drag = Some((id, c.id, c.start, pos.x));
-                    }
-                    if !trimming
-                        && cresp.dragged()
-                        && let Some((dt, dc, orig_start, start_x)) = self.clip_drag
-                        && dt == id
-                        && dc == c.id
-                        && let Some(pos) = cresp.interact_pointer_pos()
-                    {
-                        let delta_secs = f64::from(pos.x - start_x) / f64::from(self.px_per_sec.max(1.0));
-                        let delta_samples = (delta_secs * rate).round() as i64;
-                        move_clip_to = Some((id, c.id, (orig_start + delta_samples).max(0)));
-                    }
-                    if cresp.drag_stopped() {
-                        self.clip_drag = None;
+                        if !self.sel_clips.contains(&c.id) {
+                            self.sel_clips = vec![c.id];
+                        }
+                        drag_begin = Some((c.id, id, press));
                     }
                     if cresp.double_clicked() {
                         self.edit_request = Some((id, ci + 1));
                     }
-                    let can_split = ph_samples > c.start && ph_samples < c.end();
+                    let facts = menu::facts(c, mt.session.edit.playhead, mt.session.edit.selection);
                     cresp.context_menu(|ui| {
-                        if ui.button("Edit in Waveform Editor").clicked() {
-                            self.edit_request = Some((id, ci + 1));
-                            ui.close();
-                        }
-                        if ui.add_enabled(can_split, egui::Button::new("Split at Playhead")).clicked() {
-                            split_clip_at = Some((id, c.id, ph_samples));
-                            ui.close();
-                        }
-                        if ui.button(if c.muted { "Unmute Clip" } else { "Mute Clip" }).clicked() {
-                            toggle_clip_mute = Some((id, c.id));
-                            ui.close();
-                        }
-                        if ui.button(if c.time_locked { "Unlock in Time" } else { "Lock in Time" }).clicked() {
-                            toggle_clip_lock = Some((id, c.id));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Clip Properties…").clicked() {
-                            let m = mt.clip_tempo(c.id);
-                            self.props = Some(PropsForm {
-                                track: id,
-                                clip: c.id,
-                                name: c.name.clone(),
-                                gain: c.gain_db,
-                                fade_in_ms: (c.fade_in.len as f64 / rate * 1000.0) as f32,
-                                fade_out_ms: (c.fade_out.len as f64 / rate * 1000.0) as f32,
-                                muted: c.muted,
-                                locked: c.time_locked,
-                                bpm: m.bpm.map(|b| b.to_string()).unwrap_or_default(),
-                                beats: m.beats.map(|b| b.to_string()).unwrap_or_default(),
-                                key: m.key.unwrap_or_default(),
-                            });
-                            ui.close();
-                        }
-                        if ui.button("Remove Clip").clicked() {
-                            delete_clip = Some((id, c.id));
-                            ui.close();
+                        if let Some(cmd) = menu::clip_menu(ui, &menu_state, &facts) {
+                            pending = Some(cmd);
                         }
                     });
                 }
@@ -1837,14 +1927,50 @@ impl MtView {
         });
         self.scroll_x = scroll_out.state.offset.x;
         self.scroll_y = scroll_out.state.offset.y;
-        if let Some((tid, cid, new_start)) = move_clip_to
-            && let Some(tr) = mt.session.track_mut(tid)
-        {
-            for pl in &mut tr.playlists {
-                if let Some(clip) = pl.clips.iter_mut().find(|c| c.id == cid) {
-                    clip.start = new_start;
+        // A clip drag: the clips under way follow the pointer, in time and across tracks.
+        if let Some((clip, track, press)) = drag_begin {
+            let group = |c: ClipId| if self.suspend_groups { vec![c] } else { mt.group_members(c) };
+            let mut ids: Vec<ClipId> = self.sel_clips.iter().flat_map(|c| group(*c)).collect();
+            ids.extend(group(clip));
+            ids.sort_by_key(|c| c.0);
+            ids.dedup();
+            let moving = ids.into_iter().filter_map(|c| Some((c, mt.clip_track(c)?, mt.clip(c)?.start))).collect();
+            menu::push_undo(&mut self.undo, &mut self.redo, &mut self.undo_gen, self.session_gen, &mt.session);
+            self.clip_drag = Some(ClipDrag { clip, track, press, moving });
+        }
+        if let Some(d) = self.clip_drag.clone() {
+            let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+            if let Some(p) = pos {
+                let rate = f64::from(mt.rate().max(1));
+                let delta = (f64::from(p.x - d.press.x) / f64::from(self.px_per_sec.max(1.0)) * rate).round() as i64;
+                let kind = mt.session.track(d.track).map_or(TrackKind::Audio, |t| t.kind);
+                let order = mt.clip_tracks(kind);
+                // The track under the pointer (above the first: the first; below the last: the last).
+                let rows: Vec<&(TrackId, Rect, Rect)> = self.last_rows.iter().filter(|(t, _, _)| order.contains(t)).collect();
+                let under = rows.iter().find(|(_, r, _)| p.y < r.bottom()).or(rows.last()).map(|(t, _, _)| *t);
+                let at = |t: TrackId| order.iter().position(|x| *x == t);
+                let shift = match (under.and_then(&at), at(d.track)) {
+                    (Some(to), Some(from)) => to as isize - from as isize,
+                    _ => 0,
+                };
+                // The whole set moves by one shift that keeps every clip on a track.
+                let idx: Vec<isize> = d.moving.iter().filter_map(|(_, t, _)| at(*t)).map(|i| i as isize).collect();
+                let (lo, hi) = (idx.iter().copied().min().unwrap_or(0), idx.iter().copied().max().unwrap_or(0));
+                let shift = shift.max(-lo).min((order.len() as isize - 1 - hi).max(-lo));
+                for (c, t, start) in &d.moving {
+                    let to = at(*t).and_then(|i| order.get((i as isize + shift) as usize)).copied().unwrap_or(*t);
+                    note(&mut failure, mt.move_clip(*c, to, (start + delta).max(0)));
                 }
-                pl.sort();
+                if let Some(t) = mt.clip_track(d.clip) {
+                    self.selected = Some(t);
+                    self.sel_clip = Some((t, d.clip));
+                }
+            }
+            if !down {
+                self.clip_drag = None;
+                if self.undo.last() == Some(&mt.session) {
+                    self.undo.pop();
+                }
             }
         }
         if let Some((tid, cid, is_start, new_edge)) = trim_clip_to
@@ -1861,40 +1987,8 @@ impl MtView {
                 pl.sort();
             }
         }
-        if let Some((tid, cid, at)) = split_clip_at {
-            note(&mut failure, mt.split_clip(tid, cid, at).map(|_| ()));
-        }
-        if let Some((tid, cid)) = toggle_clip_mute
-            && let Some(tr) = mt.session.track_mut(tid)
-        {
-            for pl in &mut tr.playlists {
-                if let Some(clip) = pl.clips.iter_mut().find(|c| c.id == cid) {
-                    clip.muted = !clip.muted;
-                }
-            }
-        }
-        if let Some((tid, cid)) = toggle_clip_lock
-            && let Some(tr) = mt.session.track_mut(tid)
-        {
-            for pl in &mut tr.playlists {
-                if let Some(clip) = pl.clips.iter_mut().find(|c| c.id == cid) {
-                    clip.time_locked = !clip.time_locked;
-                }
-            }
-        }
         if let Some((tid, bid)) = route_track {
             note(&mut failure, mt.route_track_to_bus(tid, bid));
-        }
-        if let Some((tid, cid)) = delete_clip
-            && let Some(tr) = mt.session.track_mut(tid)
-        {
-            for pl in &mut tr.playlists {
-                pl.clips.retain(|c| c.id != cid);
-            }
-            self.sel_clips.retain(|x| *x != cid);
-            if self.sel_clip == Some((tid, cid)) {
-                self.sel_clip = None;
-            }
         }
         if let Some(id) = remove {
             self.sel_clips.clear();
@@ -1903,8 +1997,14 @@ impl MtView {
             }
             note(&mut failure, mt.remove_track(id));
         }
+        if trim_ended && self.undo.last() == Some(&mt.session) {
+            self.undo.pop();
+        }
         if failure.is_some() {
             self.message = failure;
+        }
+        if let Some(cmd) = pending {
+            self.run_cmd(cmd, doc);
         }
     }
 
