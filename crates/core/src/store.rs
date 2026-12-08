@@ -286,6 +286,11 @@ pub fn stale_sessions(root: &Path) -> Vec<StaleSession> {
 /// Every stale session folder under `root` (the checks of [`stale_sessions`]), and for each
 /// whether it holds a journal, so it is not for sweeping but for recovery.
 pub(crate) fn stale_candidates(root: &Path) -> Vec<(StaleSession, bool)> {
+    stale_candidates_at(root, std::time::SystemTime::now())
+}
+
+/// Time-parameterized variant of [`stale_candidates`] for age-aware sweeps.
+pub(crate) fn stale_candidates_at(root: &Path, now: std::time::SystemTime) -> Vec<(StaleSession, bool)> {
     let machine = machine_id();
     if machine.is_empty() {
         return Vec::new();
@@ -309,6 +314,9 @@ pub(crate) fn stale_candidates(root: &Path) -> Vec<(StaleSession, bool)> {
             continue; // a running program holds it
         }
         drop(held);
+        if crate::sessions::has_fresh_active(&dir, now) {
+            continue;
+        }
         let bytes = std::fs::read_dir(&dir).map_or(0, |d| d.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum());
         let journaled = has_journal(&dir);
         out.push((StaleSession { dir, pid, bytes }, journaled));
@@ -329,8 +337,8 @@ pub fn sweep_stale_sessions(root: Option<&Path>) -> u64 {
     let root = root.map_or_else(default_sessions_root, Path::to_path_buf);
     let mut freed = 0;
     for s in stale_sessions(&root) {
-        // A journal may have appeared since the list was made: then it is not ours to remove.
-        if has_journal(&s.dir) {
+        // A journal or active heartbeat may have appeared since the list was made: keep it.
+        if has_journal(&s.dir) || crate::sessions::has_fresh_active(&s.dir, std::time::SystemTime::now()) {
             continue;
         }
         match std::fs::remove_dir_all(&s.dir) {
@@ -447,6 +455,7 @@ impl Store {
         held.try_lock().map_err(|e| io::Error::other(format!("could not lock the session: {e}")))?;
         let mut lock_file = OpenOptions::new().write(true).create_new(true).open(dir.join(LOCK_FILE))?;
         lock_file.write_all(Store::lock_text().as_bytes())?;
+        let _ = crate::sessions::touch_active(dir);
         Ok(Store {
             inner: Arc::new(Inner {
                 dir: dir.to_path_buf(),
@@ -481,6 +490,7 @@ impl Store {
         let tmp = dir.join("session.lock.tmp");
         std::fs::write(&tmp, Store::lock_text())?;
         std::fs::rename(&tmp, dir.join(LOCK_FILE))?;
+        let _ = crate::sessions::touch_active(dir);
         let mut packs = HashMap::new();
         for e in std::fs::read_dir(dir)?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -850,6 +860,11 @@ impl Store {
     pub fn clear_cache(&self) {
         lock(&self.inner.cache).clear();
     }
+
+    /// Refresh the live `.active` heartbeat file in this session folder.
+    pub fn touch_active(&self) -> io::Result<()> {
+        crate::sessions::touch_active(&self.inner.dir)
+    }
 }
 
 impl Drop for Inner {
@@ -864,11 +879,12 @@ impl Drop for Inner {
         if let Ok(h) = self.held.get_mut() {
             *h = None;
         }
-        if !self.keep.load(Ordering::Relaxed)
-            && !self.frozen.load(Ordering::SeqCst)
-            && let Err(e) = std::fs::remove_dir_all(&self.dir)
-        {
-            log::warn!("could not remove the session folder {}: {e}", self.dir.display());
+        if !self.keep.load(Ordering::Relaxed) && !self.frozen.load(Ordering::SeqCst) {
+            if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+                log::warn!("could not remove the session folder {}: {e}", self.dir.display());
+            }
+        } else if !self.frozen.load(Ordering::SeqCst) {
+            crate::sessions::clear_active(&self.dir);
         }
     }
 }

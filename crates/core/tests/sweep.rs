@@ -3,8 +3,13 @@
 //! removed it. `sweep_stale_sessions` removes those, and only those.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use wavcraft_core::autosave::{JOURNAL_FILE, JOURNAL_TMP};
+use wavcraft_core::sessions::{
+    ACTIVE_FILE, ACTIVE_HEARTBEAT_TTL, background_thread_count, background_thread_count_for, build_background_pool, cleanup_old_sessions,
+    clear_active, disk_usage, has_fresh_active, removable, touch_active,
+};
 use wavcraft_core::store::{HELD_FILE, LOCK_FILE, Store, StoreOptions, has_journal, machine_id, stale_sessions, sweep_stale_sessions, this_host};
 
 /// A folder in the system's temp directory, removed when dropped.
@@ -203,4 +208,78 @@ fn c86b_only_the_session_without_a_journal_is_swept() {
     assert!(sweep_stale_sessions(Some(&t.0)) >= 4096);
     assert!(!gone.exists());
     assert!(kept.join(JOURNAL_FILE).exists());
+}
+
+#[test]
+fn s56_fresh_active_heartbeat_protects_session_from_sweep_and_cleanup() {
+    let t = TempDir::new("active-guard");
+    let dir = session(&t.0, "8888888888888888", Some(&dead_lock()));
+    touch_active(&dir).unwrap();
+    let now = SystemTime::now();
+    assert!(dir.join(ACTIVE_FILE).exists());
+    assert!(has_fresh_active(&dir, now));
+    // Startup sweep skips any folder with a fresh .active marker.
+    assert!(stale_sessions(&t.0).is_empty());
+    assert_eq!(sweep_stale_sessions(Some(&t.0)), 0);
+    // Manual Preferences > Data cleanup also skips fresh .active sessions even with older_than_days = 0.
+    assert!(removable(&t.0, 0, now).is_empty());
+    assert_eq!(cleanup_old_sessions(&t.0, 0, now), 0);
+    assert!(dir.exists());
+
+    // Once the heartbeat expires past ACTIVE_HEARTBEAT_TTL, it becomes cleanable.
+    let expired_now = now + ACTIVE_HEARTBEAT_TTL + Duration::from_secs(60);
+    assert!(!has_fresh_active(&dir, expired_now));
+    assert_eq!(removable(&t.0, 0, expired_now).len(), 1);
+    let freed = cleanup_old_sessions(&t.0, 0, expired_now);
+    assert!(freed >= 4096);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn s56_cleanup_old_sessions_protects_journaled_and_reports_disk_usage() {
+    let t = TempDir::new("usage-cleanup");
+    let old_clean = session(&t.0, "9999999999999999", Some(&dead_lock()));
+    let old_journal = session(&t.0, "aaaaaaaaaaaaaaaa", Some(&dead_lock()));
+    std::fs::write(old_journal.join(JOURNAL_FILE), b"unsaved").unwrap();
+    // Pretend 8 days elapsed since both folders were touched.
+    let future = SystemTime::now() + Duration::from_secs(8 * 86_400);
+    let usage = disk_usage(&t.0, 7, future);
+    assert_eq!(usage.sessions, 2);
+    assert_eq!(usage.recoverable, 1);
+    assert_eq!(usage.stale, 1);
+    assert_eq!(usage.removable, 1);
+    assert!(usage.removable_bytes >= 4096);
+
+    let reclaimed = cleanup_old_sessions(&t.0, 7, future);
+    assert_eq!(reclaimed, usage.removable_bytes);
+    assert!(!old_clean.exists());
+    assert!(old_journal.join(JOURNAL_FILE).exists());
+}
+
+#[test]
+fn s56_clear_active_removes_marker_and_store_clears_on_drop() {
+    let t = TempDir::new("clear-active");
+    let store = Store::create_session(Some(&t.0), StoreOptions { keep: true, ..StoreOptions::default() }).unwrap();
+    let dir = store.dir().to_path_buf();
+    assert!(dir.join(ACTIVE_FILE).exists());
+    store.touch_active().unwrap();
+    assert!(has_fresh_active(&dir, SystemTime::now()));
+    drop(store);
+    assert!(!dir.join(ACTIVE_FILE).exists());
+    touch_active(&dir).unwrap();
+    assert!(dir.join(ACTIVE_FILE).exists());
+    clear_active(&dir);
+    assert!(!dir.join(ACTIVE_FILE).exists());
+}
+
+#[test]
+fn s56_background_thread_cap_leaves_headroom_for_audio_and_ui() {
+    assert_eq!(background_thread_count_for(0), 1);
+    assert_eq!(background_thread_count_for(1), 1);
+    assert_eq!(background_thread_count_for(2), 1);
+    assert_eq!(background_thread_count_for(3), 1);
+    assert_eq!(background_thread_count_for(4), 2);
+    assert_eq!(background_thread_count_for(16), 14);
+    let pool = build_background_pool().expect("build background pool");
+    assert_eq!(pool.current_num_threads(), background_thread_count());
 }
