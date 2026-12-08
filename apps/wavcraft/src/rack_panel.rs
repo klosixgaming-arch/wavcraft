@@ -184,9 +184,11 @@ impl RackPanel {
         ui.separator();
 
         // Numbered slot list with green power toggle LEDs.
-        let slot_w = (ui.available_width() - 78.0).max(96.0);
+        // Keep enough reserve for index, power LED, Edit and "..." buttons so picking an effect
+        // can never widen the left sidebar beyond its user-chosen width.
+        let avail_w = ui.available_width();
         for i in 0..self.config.slots.len() {
-            self.slot_row(ui, i, slot_w);
+            self.slot_row(ui, i, avail_w);
         }
         ui.separator();
 
@@ -245,10 +247,13 @@ impl RackPanel {
         }
     }
 
-    fn slot_row(&mut self, ui: &mut egui::Ui, i: usize, slot_w: f32) {
+    fn slot_row(&mut self, ui: &mut egui::Ui, i: usize, avail_w: f32) {
         let current = self.config.slots[i].effect.clone();
         let has_fx = current.is_some();
         let enabled = self.config.slots[i].enabled;
+        let effect = current.as_deref().and_then(effects::find);
+        let reserve = if effect.is_some() { 156.0 } else { 118.0 };
+        let slot_w = (avail_w - reserve).clamp(56.0, 260.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_sized([16.0, 18.0], egui::Label::new(egui::RichText::new(format!("{}", i + 1)).weak().monospace()));

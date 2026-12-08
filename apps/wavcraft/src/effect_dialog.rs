@@ -6,6 +6,8 @@ use wavcraft_core::effects::{self, Effect, ParamDesc, ParamKind};
 use wavcraft_core::generate;
 use wavcraft_core::presets::Presets;
 
+use crate::parametric_eq_ui::{self, PeqPresetAction, PeqUiState};
+
 /// What the user did with the dialog this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -30,6 +32,8 @@ pub struct EffectDialog {
     /// Opened from the Effects Rack for this slot: OK stores the settings there instead of
     /// running the effect (f31).
     pub rack_slot: Option<usize>,
+    /// Opened from the Multitrack Clip Effects Rack for this slot.
+    pub mt_clip_rack_slot: Option<usize>,
     /// True while a live preview runs; the app sets it each frame. The Preview button then
     /// reads Stop Preview.
     pub preview_on: bool,
@@ -39,6 +43,8 @@ pub struct EffectDialog {
     preset_name: String,
     /// What the last preset action said.
     note: String,
+    /// UI-only state for the custom Parametric Equalizer dialog.
+    peq_ui: PeqUiState,
 }
 
 /// A click in the Presets menu, run after the window is drawn.
@@ -62,9 +68,11 @@ impl EffectDialog {
             values,
             generator: false,
             rack_slot: None,
+            mt_clip_rack_slot: None,
             preview_on: false,
             preset_name: String::new(),
             note: String::new(),
+            peq_ui: PeqUiState::default(),
         })
     }
 
@@ -78,9 +86,11 @@ impl EffectDialog {
             values,
             generator: true,
             rack_slot: None,
+            mt_clip_rack_slot: None,
             preview_on: false,
             preset_name: String::new(),
             note: String::new(),
+            peq_ui: PeqUiState::default(),
         })
     }
 
@@ -192,6 +202,36 @@ impl EffectDialog {
     /// Draw the dialog; `Some` when OK / Enter or Cancel / Escape was chosen. `presets` is the
     /// folder the Presets menu reads and writes (None when there is no config folder).
     pub fn show(&mut self, ctx: &egui::Context, presets: Option<&Presets>) -> Option<Answer> {
+        if !self.generator && self.id() == "parametric_eq" {
+            let mut reset_req = false;
+            let (mut answer, peq_action) = parametric_eq_ui::show(
+                ctx,
+                &mut self.values,
+                &mut self.peq_ui,
+                self.preview_on,
+                &mut self.preset_name,
+                &self.note,
+                presets,
+                &mut reset_req,
+            );
+            if reset_req {
+                self.reset();
+            }
+            match peq_action {
+                Some(PeqPresetAction::Save) => self.save_preset(presets),
+                Some(PeqPresetAction::LoadUser(name)) => self.load_preset(presets, &name),
+                Some(PeqPresetAction::DeleteUser(name)) => self.delete_preset(presets, &name),
+                None => {}
+            }
+            if answer.is_none() && !ctx.egui_wants_keyboard_input() {
+                if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                    answer = Some(Answer::Ok);
+                } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                    answer = Some(Answer::Cancel);
+                }
+            }
+            return answer;
+        }
         let (title, descs) = (self.name(), self.descs());
         let id = self.id();
         let mut answer = None;

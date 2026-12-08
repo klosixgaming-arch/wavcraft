@@ -3,20 +3,51 @@
 //! command and shortcut; what WavCraft cannot do yet is shown greyed out, as Audition greys out
 //! what does not apply. The menus only say what was chosen ([`MtCmd`]); [`MtView::run_cmd`] does
 //! it, after the frame's drawing lets go of the session. Also here: the Multitrack undo stack
-//! (a snapshot of the session before each edit), the clip clipboard, Bounce To New Track, and the
-//! Session Properties and Add Tracks dialogs.
+//! (a full snapshot of the session plus clip types and tempo metadata before each edit), the clip
+//! clipboard, Bounce To New Track, and all Multitrack modal / inline dialogs.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 use egui::Ui;
 use wavcraft_core::Document;
 use wavcraft_core::mixdown::{MixdownOptions, render_to_buffer};
 use wavcraft_core::multitrack::soundcraft_model::time::Range;
-use wavcraft_core::multitrack::soundcraft_model::{ChannelFormat, Clip, ClipId, Session, TrackKind};
-use wavcraft_core::multitrack::{AudioType, MAX_IMPORT_SAMPLES, ModelBuffer, track_info};
+use wavcraft_core::multitrack::soundcraft_model::{ChannelFormat, Clip, ClipId, Session, TrackId, TrackKind};
+use wavcraft_core::multitrack::{AudioType, ClipTempo, MAX_IMPORT_SAMPLES, ModelBuffer, Multitrack};
 
-use super::{MtView, PropsForm};
+use super::{MtTool, MtView, PropsForm};
 
 /// The most edits the Multitrack undo stack keeps.
 const UNDO_DEPTH: usize = 100;
+
+/// One open or imported file offered in `Insert > Files` and drag-and-drop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenFileEntry {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub doc_idx: Option<usize>,
+}
+
+/// Complete Multitrack undo snapshot: session model plus side maps (audio types and clip tempo).
+#[derive(Clone, PartialEq)]
+pub(crate) struct MtSnapshot {
+    pub session: Session,
+    pub clip_types: HashMap<ClipId, AudioType>,
+    pub tempo_meta: BTreeMap<ClipId, ClipTempo>,
+}
+
+impl MtSnapshot {
+    pub fn capture(mt: &Multitrack) -> Self {
+        let (clip_types, tempo_meta) = mt.snapshot_extras();
+        Self { session: mt.session.clone(), clip_types, tempo_meta }
+    }
+
+    pub fn matches(&self, mt: &Multitrack) -> bool {
+        let (ct, tm) = mt.snapshot_extras();
+        self.session == mt.session && self.clip_types == ct && self.tempo_meta == tm
+    }
+}
 
 /// Where Ripple Delete > Time Selection cuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +67,16 @@ pub(crate) enum MixScope {
     SelectedClipsInTimeSelection,
 }
 
-/// A command from a Multitrack right-click menu (or its shortcut).
+/// Marker types offered in the Marker submenu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MtMarkerKind {
+    Cue,
+    Subclip,
+    CdTrack,
+    CartTimer,
+}
+
+/// A command from a Multitrack right-click menu (or its shortcut / top menu bar).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MtCmd {
     EditSource,
@@ -49,12 +89,27 @@ pub(crate) enum MtCmd {
     TrimToSelection,
     TrimInToPlayhead,
     TrimOutToPlayhead,
+    BringToFront,
+    SendToBack,
+    NudgeLeft,
+    NudgeRight,
     Split,
     SplitAll,
+    MergeClips,
+    ConvertToUnique,
+    SilenceSelection,
+    MatchClipLoudness,
+    InlineRename,
+    InlineClipGain,
+    OpenClipColor,
     ClipProperties,
-    ClipColor(Option<[u8; 3]>),
     LockInTime,
+    ToggleLoop,
     Mute,
+    RevealInFiles,
+    LinkMedia,
+    StretchMode(bool),
+    StretchProperties,
     SelectAll,
     DeselectAll,
     AllClipsInTrack,
@@ -78,9 +133,11 @@ pub(crate) enum MtCmd {
     DeleteEmptyTracks,
     DeleteSelectedTrack,
     DuplicateSelectedTrack,
+    InsertSilence,
     InsertFiles,
     InsertDocument,
-    AddCueMarker,
+    InsertOpenEntry(usize),
+    AddMarker(MtMarkerKind),
     Mixdown(MixScope),
     ExportMixdown(MixScope),
     Bounce(MixScope),
@@ -88,13 +145,23 @@ pub(crate) enum MtCmd {
 }
 
 impl MtCmd {
-    /// Whether the command can change the session (so an undo step is kept for it).
+    /// Whether the command can change the session immediately (so an undo step is kept for it).
     fn edits(&self) -> bool {
         !matches!(
             self,
             MtCmd::EditSource
                 | MtCmd::Copy
                 | MtCmd::ClipProperties
+                | MtCmd::InlineRename
+                | MtCmd::InlineClipGain
+                | MtCmd::OpenClipColor
+                | MtCmd::MatchClipLoudness
+                | MtCmd::StretchProperties
+                | MtCmd::RevealInFiles
+                | MtCmd::LinkMedia
+                | MtCmd::InsertSilence
+                | MtCmd::InsertFiles
+                | MtCmd::InsertOpenEntry(_)
                 | MtCmd::SelectAll
                 | MtCmd::DeselectAll
                 | MtCmd::AllClipsInTrack
@@ -105,7 +172,6 @@ impl MtCmd {
                 | MtCmd::ClipsOfType(_)
                 | MtCmd::SuspendGroups
                 | MtCmd::AddTracks
-                | MtCmd::InsertFiles
                 | MtCmd::Mixdown(_)
                 | MtCmd::ExportMixdown(_)
                 | MtCmd::SessionProperties
@@ -113,11 +179,14 @@ impl MtCmd {
     }
 }
 
-/// A Multitrack request only the app can carry out: a mixdown into a new file (then the Export
-/// dialog, for Export Mixdown).
+/// A Multitrack request only the app can carry out.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MtRequest {
     Mixdown { selected_only: bool, range: Option<(i64, i64)>, export: bool },
+    RevealInFiles(String),
+    FocusEffectsRack,
+    InsertOpenDoc { doc_idx: usize, track: TrackId, at_secs: f64 },
+    OpenClipRackSlot(usize),
 }
 
 /// What the menus need to know to grey out what does not apply.
@@ -126,6 +195,7 @@ pub(crate) struct MenuState {
     pub clipboard: bool,
     pub time_selection: bool,
     pub selected_clips: usize,
+    pub selected_audio_same_track: bool,
     pub selected_grouped: bool,
     pub any_groups: bool,
     pub groups_suspended: bool,
@@ -134,6 +204,7 @@ pub(crate) struct MenuState {
     pub any_clips: bool,
     pub under_playhead: bool,
     pub doc_name: Option<String>,
+    pub open_files: Vec<OpenFileEntry>,
 }
 
 /// The clip a clip menu is about.
@@ -142,6 +213,8 @@ pub(crate) struct ClipFacts {
     pub audio: bool,
     pub muted: bool,
     pub locked: bool,
+    pub looped: bool,
+    pub stretched: bool,
     pub grouped: bool,
     pub playhead_inside: bool,
     pub selection_overlaps: bool,
@@ -228,10 +301,15 @@ fn groups_menu(ui: &mut Ui, st: &MenuState, focus: Option<&ClipFacts>, out: &mut
     });
 }
 
-fn stretch_and_remix(ui: &mut Ui) {
+fn stretch_and_remix(ui: &mut Ui, focus: Option<&ClipFacts>, out: &mut Option<MtCmd>) {
+    let audio = focus.is_none_or(|f| f.audio);
+    let stretched = focus.is_some_and(|f| f.stretched);
     sub(ui, true, "Stretch", |ui| {
-        sub(ui, false, "Stretch Mode", |_| {});
-        later(ui, "Stretch Properties...", "");
+        sub(ui, audio, "Stretch Mode", |ui| {
+            check(ui, audio, !stretched, "Off", "", MtCmd::StretchMode(false), out);
+            check(ui, audio, stretched, "Realtime (Vari-Speed)", "", MtCmd::StretchMode(true), out);
+        });
+        item(ui, audio, "Stretch Properties...", "", MtCmd::StretchProperties, out);
     });
     sub(ui, true, "Remix", |ui| {
         later(ui, "Enable Remix", "");
@@ -262,9 +340,14 @@ fn track_menu(ui: &mut Ui, st: &MenuState, out: &mut Option<MtCmd>) {
 
 fn insert_menu(ui: &mut Ui, st: &MenuState, out: &mut Option<MtCmd>) {
     sub(ui, true, "Insert", |ui| {
-        later(ui, "Silence...", "");
+        item(ui, st.track, "Silence...", "", MtCmd::InsertSilence, out);
         item(ui, true, "Files...", "", MtCmd::InsertFiles, out);
-        if let Some(name) = &st.doc_name {
+        if !st.open_files.is_empty() {
+            ui.separator();
+            for (idx, f) in st.open_files.iter().enumerate() {
+                item(ui, true, &f.name, "", MtCmd::InsertOpenEntry(idx), out);
+            }
+        } else if let Some(name) = &st.doc_name {
             ui.separator();
             item(ui, true, name, "", MtCmd::InsertDocument, out);
         }
@@ -273,10 +356,10 @@ fn insert_menu(ui: &mut Ui, st: &MenuState, out: &mut Option<MtCmd>) {
 
 fn marker_menu(ui: &mut Ui, out: &mut Option<MtCmd>) {
     sub(ui, true, "Marker", |ui| {
-        item(ui, true, "Add Cue Marker", "M", MtCmd::AddCueMarker, out);
-        later(ui, "Add Subclip Marker", "");
-        later(ui, "Add CD Track Marker", "Shift+M");
-        later(ui, "Add Cart Timer Marker", "");
+        item(ui, true, "Add Cue Marker", "M", MtCmd::AddMarker(MtMarkerKind::Cue), out);
+        item(ui, true, "Add Subclip Marker", "", MtCmd::AddMarker(MtMarkerKind::Subclip), out);
+        item(ui, true, "Add CD Track Marker", "Shift+M", MtCmd::AddMarker(MtMarkerKind::CdTrack), out);
+        item(ui, true, "Add Cart Timer Marker", "", MtCmd::AddMarker(MtMarkerKind::CartTimer), out);
     });
 }
 
@@ -321,7 +404,7 @@ pub(crate) fn lane_menu(ui: &mut Ui, st: &MenuState) -> Option<MtCmd> {
     ui.separator();
     groups_menu(ui, st, None, o);
     if st.selected_clips > 0 {
-        stretch_and_remix(ui);
+        stretch_and_remix(ui, None, o);
     }
     ui.separator();
     track_menu(ui, st, o);
@@ -357,37 +440,33 @@ pub(crate) fn clip_menu(ui: &mut Ui, st: &MenuState, c: &ClipFacts) -> Option<Mt
         item(ui, c.playhead_inside && !c.locked, "Trim In Point to Playhead", "", MtCmd::TrimInToPlayhead, o);
         item(ui, c.playhead_inside && !c.locked, "Trim Out Point to Playhead", "", MtCmd::TrimOutToPlayhead, o);
     });
-    later(ui, "Bring Clip to Front", "");
-    later(ui, "Send Clip to Back", "");
+    item(ui, true, "Bring Clip to Front", "", MtCmd::BringToFront, o);
+    item(ui, true, "Send Clip to Back", "", MtCmd::SendToBack, o);
+    item(ui, !c.locked, "Nudge Left", "Alt+Left", MtCmd::NudgeLeft, o);
+    item(ui, !c.locked, "Nudge Right", "Alt+Right", MtCmd::NudgeRight, o);
     ui.separator();
     item(ui, c.playhead_inside, "Split", "Ctrl+K", MtCmd::Split, o);
     item(ui, st.under_playhead, "Split All Clips under Playhead", "Ctrl+Alt+Shift+K", MtCmd::SplitAll, o);
-    later(ui, "Merge Clips", "");
-    later(ui, "Convert To Unique Copy", "");
-    later(ui, "Silence Time Selection in Selected Clips", "");
-    later(ui, "Match Clip Loudness...", "");
+    item(ui, st.selected_audio_same_track, "Merge Clips", "", MtCmd::MergeClips, o);
+    item(ui, c.audio, "Convert To Unique Copy", "", MtCmd::ConvertToUnique, o);
+    item(ui, st.time_selection && c.selection_overlaps, "Silence Time Selection in Selected Clips", "", MtCmd::SilenceSelection, o);
+    item(ui, c.audio, "Match Clip Loudness...", "", MtCmd::MatchClipLoudness, o);
     later(ui, "Automatic Speech Alignment...", "");
     ui.separator();
-    item(ui, true, "Rename", "", MtCmd::ClipProperties, o);
-    item(ui, true, "Clip Gain", "Shift+G", MtCmd::ClipProperties, o);
-    sub(ui, true, "Clip/Group Color...", |ui| {
-        item(ui, true, "Track Color", "", MtCmd::ClipColor(None), o);
-        ui.separator();
-        for (name, rgb) in track_info::palette() {
-            item(ui, true, name, "", MtCmd::ClipColor(Some(*rgb)), o);
-        }
-    });
+    item(ui, true, "Rename", "", MtCmd::InlineRename, o);
+    item(ui, c.audio, "Clip Gain", "Shift+G", MtCmd::InlineClipGain, o);
+    item(ui, true, "Clip/Group Color...", "", MtCmd::OpenClipColor, o);
     check(ui, true, c.locked, "Lock in Time", "", MtCmd::LockInTime, o);
-    later(ui, "Loop", "");
+    check(ui, c.audio, c.looped, "Loop", "", MtCmd::ToggleLoop, o);
     check(ui, true, c.muted, "Mute", "", MtCmd::Mute, o);
     ui.separator();
-    later(ui, "Reveal Clips In Files Panel", "");
-    later(ui, "Link Media...", "");
+    item(ui, c.audio, "Reveal Clips In Files Panel", "", MtCmd::RevealInFiles, o);
+    item(ui, c.audio, "Link Media...", "", MtCmd::LinkMedia, o);
     ui.separator();
     select_menu(ui, st, o);
     ui.separator();
     groups_menu(ui, st, Some(c), o);
-    stretch_and_remix(ui);
+    stretch_and_remix(ui, Some(c), o);
     ui.separator();
     track_menu(ui, st, o);
     ui.separator();
@@ -419,6 +498,46 @@ pub(crate) struct AddTracksForm {
     bus: bool,
 }
 
+/// Clip > Match Clip Loudness dialog state.
+pub(crate) struct MatchLoudnessForm {
+    clips: Vec<ClipId>,
+    target_lufs: f64,
+}
+
+/// Insert > Silence dialog state.
+pub(crate) struct SilenceInsertForm {
+    track: TrackId,
+    at_secs: f64,
+    duration_secs: f64,
+}
+
+/// Stretch > Stretch Properties dialog state.
+pub(crate) struct StretchPropsForm {
+    clip: ClipId,
+    ratio_pct: f64,
+    base_secs: f64,
+}
+
+/// Clip/Group Color full picker dialog state.
+pub(crate) struct ClipColorForm {
+    clips: Vec<ClipId>,
+    rgb: [u8; 3],
+}
+
+/// Inline Clip Rename popover state.
+pub(crate) struct InlineRenameForm {
+    clip: ClipId,
+    name: String,
+    focus: bool,
+}
+
+/// Inline Clip Gain popover state (`Shift+G`).
+pub(crate) struct InlineGainForm {
+    clips: Vec<ClipId>,
+    gain_db: f32,
+    checkpointed: bool,
+}
+
 impl MtView {
     /// An Edit command or shortcut while the Multitrack Editor is up; returns whether it was the
     /// session's (otherwise the Waveform Editor's file takes it).
@@ -434,7 +553,11 @@ impl MtView {
                 return true;
             }
             A::ToolSelect => {
-                self.tool = super::MtTool::TimeSelection;
+                self.tool = MtTool::TimeSelection;
+                return true;
+            }
+            A::ToolMarquee => {
+                self.tool = MtTool::Marquee;
                 return true;
             }
             A::Cut => MtCmd::Cut,
@@ -444,23 +567,42 @@ impl MtView {
             A::SelectAll => MtCmd::SelectAll,
             A::DeselectAll => MtCmd::DeselectAll,
             A::ClearTimeSelection => MtCmd::ClearTimeSelection,
-            A::MarkerAdd => MtCmd::AddCueMarker,
+            A::MarkerAdd => MtCmd::AddMarker(MtMarkerKind::Cue),
             _ => return false,
         };
         self.run_cmd(cmd, doc);
         true
     }
 
+    /// Public trigger for top-bar Clip menu actions (Nudge Left / Right, Split, Merge, etc.).
+    pub fn nudge_selected(&mut self, right: bool) {
+        self.run_cmd(if right { MtCmd::NudgeRight } else { MtCmd::NudgeLeft }, None);
+    }
+
+    pub fn has_selected_clips(&self) -> bool {
+        let Some(mt) = &self.mt else { return false };
+        self.sel_clips.iter().any(|c| mt.clip(*c).is_some())
+    }
+
     /// What the menus grey out, from the session and the selection now.
-    pub(crate) fn menu_state(&self, doc: Option<&Document>) -> MenuState {
+    pub(crate) fn menu_state(&self, doc: Option<&Document>, open_files: &[OpenFileEntry]) -> MenuState {
         let Some(mt) = &self.mt else { return MenuState::default() };
         let ph = mt.session.edit.playhead;
         let track = self.selected.and_then(|t| mt.session.track(t)).filter(|t| t.kind == TrackKind::Audio);
         let sel: Vec<ClipId> = self.sel_clips.iter().copied().filter(|c| mt.clip(*c).is_some()).collect();
+        let mut per_track: HashMap<TrackId, usize> = HashMap::new();
+        for &cid in &sel {
+            if let Some((tid, c)) = mt.session.find_clip(cid)
+                && c.is_audio()
+            {
+                *per_track.entry(tid).or_insert(0) += 1;
+            }
+        }
         MenuState {
             clipboard: !self.clipboard.is_empty(),
             time_selection: mt.selection_seconds().is_some(),
             selected_clips: sel.len(),
+            selected_audio_same_track: per_track.values().any(|&n| n >= 2),
             selected_grouped: sel.iter().any(|c| mt.clip(*c).is_some_and(|c| c.group.is_some())),
             any_groups: mt.session.all_clips().any(|c| c.group.is_some()),
             groups_suspended: self.suspend_groups,
@@ -469,6 +611,7 @@ impl MtView {
             any_clips: mt.clip_count() > 0,
             under_playhead: mt.session.all_clips().any(|c| c.start < ph && c.end() > ph),
             doc_name: doc.map(|d| d.path.file_stem().map_or_else(|| "Untitled".to_string(), |s| s.to_string_lossy().into_owned())),
+            open_files: open_files.to_vec(),
         }
     }
 
@@ -480,16 +623,16 @@ impl MtView {
         facts(c, mt.session.edit.playhead, mt.session.edit.selection)
     }
 
-    /// Keep an undo step: the session as it is before an edit. Steps from another session go.
+    /// Keep an undo step: the full session plus clip types and tempo before an edit.
     pub(crate) fn checkpoint(&mut self) {
         let Some(mt) = &self.mt else { return };
-        push_undo(&mut self.undo, &mut self.redo, &mut self.undo_gen, self.session_gen, &mt.session);
+        push_undo(&mut self.undo, &mut self.redo, &mut self.undo_gen, self.session_gen, mt);
     }
 
     /// Drop the last undo step when the edit it was kept for changed nothing.
     pub(crate) fn drop_checkpoint_if_unchanged(&mut self) {
         if let (Some(mt), Some(last)) = (&self.mt, self.undo.last())
-            && mt.session == *last
+            && last.matches(mt)
         {
             self.undo.pop();
         }
@@ -505,25 +648,37 @@ impl MtView {
         let Some(mt) = self.mt.as_mut() else { return false };
         let (take, keep) = if from_undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some(state) = take.pop() else { return false };
-        let now: Session = std::mem::replace(&mut mt.session, state);
+        let now = MtSnapshot::capture(mt);
+        mt.session = state.session;
+        mt.restore_extras(state.clip_types, state.tempo_meta);
         keep.push(now);
         self.sel_clips.retain(|c| mt.clip(*c).is_some());
         if self.sel_clip.is_some_and(|(_, c)| mt.clip(c).is_none()) {
             self.sel_clip = None;
         }
+        self.peak_cache.clear();
         self.clip_drag = None;
         self.clip_trim = None;
+        self.right_drag = None;
         true
     }
 
     /// Edit > Undo in the Multitrack Editor. Returns whether there was a step to undo.
     pub fn undo(&mut self) -> bool {
-        self.swap_session(true)
+        let ok = self.swap_session(true);
+        if ok {
+            self.sync_live_playback();
+        }
+        ok
     }
 
     /// Edit > Redo in the Multitrack Editor.
     pub fn redo(&mut self) -> bool {
-        self.swap_session(false)
+        let ok = self.swap_session(false);
+        if ok {
+            self.sync_live_playback();
+        }
+        ok
     }
 
     /// The time selection in samples, when it is a range.
@@ -533,14 +688,14 @@ impl MtView {
     }
 
     /// Select these clips (the first gets the focus).
-    fn select_clips(&mut self, clips: Vec<ClipId>) {
+    pub(crate) fn select_clips(&mut self, clips: Vec<ClipId>) {
         let Some(mt) = &self.mt else { return };
         self.sel_clip = clips.first().and_then(|c| Some((mt.clip_track(*c)?, *c)));
         self.sel_clips = clips;
     }
 
     /// The audio track a paste or an insert goes on: the selected one, or the first.
-    fn target_track(&self) -> Option<wavcraft_core::multitrack::soundcraft_model::TrackId> {
+    pub(crate) fn target_track(&self) -> Option<TrackId> {
         let mt = self.mt.as_ref()?;
         self.selected
             .filter(|t| mt.session.track(*t).is_some_and(|t| t.kind == TrackKind::Audio))
@@ -561,6 +716,7 @@ impl MtView {
             Ok(()) => self.message = None,
             Err(e) => self.message = Some(e),
         }
+        self.sync_live_playback();
     }
 
     fn run_cmd_inner(&mut self, cmd: MtCmd, doc: Option<&Document>) -> Result<(), String> {
@@ -600,6 +756,7 @@ impl MtView {
                 let Some(to) = self.target_track() else { return Err("add an audio track to paste onto".into()) };
                 let Some(mt) = self.mt.as_mut() else { return Ok(()) };
                 let made = mt.paste_clips(&self.clipboard, to, ph).map_err(e)?;
+                mt.bring_clips_to_front(&made);
                 self.select_clips(made);
             }
             MtCmd::RippleClips => {
@@ -635,6 +792,25 @@ impl MtView {
                     _ => clip.trim_end_to(ph),
                 }
             }
+            MtCmd::BringToFront => {
+                mt.bring_clips_to_front(&sel);
+            }
+            MtCmd::SendToBack => {
+                mt.send_clips_to_back(&sel);
+            }
+            MtCmd::NudgeLeft | MtCmd::NudgeRight => {
+                let step = ((f64::from(rate.hz()) * 0.05).round() as i64).max(1);
+                let delta = if cmd == MtCmd::NudgeRight { step } else { -step };
+                let all: Vec<ClipId> = if self.suspend_groups {
+                    sel.clone()
+                } else {
+                    let mut ids: Vec<ClipId> = sel.iter().flat_map(|c| mt.group_members(*c)).collect();
+                    ids.sort_by_key(|c| c.0);
+                    ids.dedup();
+                    ids
+                };
+                mt.nudge_clips(&all, delta);
+            }
             MtCmd::Split => {
                 if let Some(c) = focus
                     && let Some(t) = mt.clip_track(c)
@@ -644,6 +820,55 @@ impl MtView {
             }
             MtCmd::SplitAll => {
                 mt.split_all_at(ph);
+            }
+            MtCmd::MergeClips => {
+                let made = mt.merge_clips(&sel).map_err(e)?;
+                self.select_clips(made);
+            }
+            MtCmd::ConvertToUnique => {
+                let targets: Vec<ClipId> = if sel.is_empty() { focus.into_iter().collect() } else { sel.clone() };
+                for c in targets {
+                    mt.convert_clip_to_unique(c).map_err(e)?;
+                }
+            }
+            MtCmd::SilenceSelection => {
+                let Some((a, b)) = sel_range else { return Err("make a time selection first".into()) };
+                mt.silence_selection_in_clips(&sel, a, b).map_err(e)?;
+                self.sel_clips.retain(|c| mt.clip(*c).is_some());
+                if self.sel_clip.is_some_and(|(_, c)| mt.clip(c).is_none()) {
+                    self.sel_clip = self.sel_clips.first().and_then(|c| Some((mt.clip_track(*c)?, *c)));
+                }
+            }
+            MtCmd::MatchClipLoudness => {
+                let targets: Vec<ClipId> = if sel.is_empty() { focus.into_iter().collect() } else { sel.clone() };
+                if !targets.is_empty() {
+                    self.match_loudness = Some(MatchLoudnessForm { clips: targets, target_lufs: -16.0 });
+                }
+            }
+            MtCmd::InlineRename => {
+                if let Some(c) = focus
+                    && let Some(cl) = mt.clip(c)
+                {
+                    self.inline_rename = Some(InlineRenameForm { clip: c, name: cl.name.clone(), focus: true });
+                }
+            }
+            MtCmd::InlineClipGain => {
+                let targets: Vec<ClipId> = if sel.is_empty() { focus.into_iter().collect() } else { sel.clone() };
+                if let Some(c) = focus
+                    && let Some(cl) = mt.clip(c)
+                {
+                    self.inline_gain = Some(InlineGainForm { clips: targets, gain_db: cl.gain_db, checkpointed: false });
+                }
+            }
+            MtCmd::OpenClipColor => {
+                let all: Vec<ClipId> = sel.iter().flat_map(|c| mt.group_members(*c)).collect();
+                let rgb = focus
+                    .and_then(|c| {
+                        let cl = mt.clip(c)?;
+                        cl.color.or_else(|| mt.clip_track(c).and_then(|t| mt.session.track(t)).map(|t| t.color))
+                    })
+                    .unwrap_or([86, 132, 214]);
+                self.clip_color = Some(ClipColorForm { clips: all, rgb });
             }
             MtCmd::ClipProperties => {
                 if let Some(c) = focus
@@ -666,14 +891,6 @@ impl MtView {
                     });
                 }
             }
-            MtCmd::ClipColor(color) => {
-                let all: Vec<ClipId> = sel.iter().flat_map(|c| mt.group_members(*c)).collect();
-                for c in all {
-                    if let Some(clip) = mt.session.find_clip_mut(c) {
-                        clip.color = color;
-                    }
-                }
-            }
             MtCmd::LockInTime | MtCmd::Mute => {
                 let on = focus.and_then(|c| mt.clip(c)).is_some_and(|c| if cmd == MtCmd::Mute { c.muted } else { c.time_locked });
                 for c in &sel {
@@ -684,6 +901,74 @@ impl MtView {
                             clip.time_locked = !on;
                         }
                     }
+                }
+            }
+            MtCmd::ToggleLoop => {
+                let targets: Vec<ClipId> = if sel.is_empty() { focus.into_iter().collect() } else { sel.clone() };
+                for c in targets {
+                    mt.toggle_clip_loop(c).map_err(e)?;
+                }
+            }
+            MtCmd::RevealInFiles => {
+                if let Some(c) = focus
+                    && let Some(cl) = mt.clip(c)
+                    && let Some(src_id) = cl.source()
+                {
+                    let key = mt
+                        .session
+                        .sources
+                        .iter()
+                        .find(|s| s.id == src_id)
+                        .map(|s| if !s.path.is_empty() { s.path.clone() } else { s.name.clone() })
+                        .unwrap_or_else(|| cl.name.clone());
+                    self.request = Some(MtRequest::RevealInFiles(key));
+                }
+            }
+            MtCmd::LinkMedia => {
+                let Some(c) = focus else { return Ok(()) };
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Link Media")
+                    .add_filter("Audio", &["wav", "wave", "bwf", "aif", "aiff", "flac", "mp3", "ogg", "m4a", "caf"])
+                    .pick_file()
+                {
+                    self.checkpoint();
+                    let res: Result<(), String> = self.mt.as_mut().map_or(Ok(()), |m| {
+                        let src = m.relink_clip_media(c, &path).map_err(e)?;
+                        self.peak_cache.remove(&src);
+                        Ok(())
+                    });
+                    self.drop_checkpoint_if_unchanged();
+                    res?;
+                }
+            }
+            MtCmd::StretchMode(enable) => {
+                let targets: Vec<ClipId> = if sel.is_empty() { focus.into_iter().collect() } else { sel.clone() };
+                for c in targets {
+                    if !enable {
+                        mt.set_clip_stretch(c, 1.0).map_err(e)?;
+                    } else if mt.clip(c).is_some_and(|cl| (cl.stretch - 1.0).abs() < 1e-4) {
+                        mt.set_clip_stretch(c, 1.0).map_err(e)?;
+                        // Open Stretch Properties right away when enabling from 100%.
+                        if Some(c) == focus
+                            && let Some(cl) = mt.clip(c)
+                        {
+                            let sr = f64::from(mt.rate().max(1));
+                            self.stretch_props = Some(StretchPropsForm {
+                                clip: c,
+                                ratio_pct: cl.stretch * 100.0,
+                                base_secs: cl.length as f64 / sr / cl.stretch.max(0.01),
+                            });
+                        }
+                    }
+                }
+            }
+            MtCmd::StretchProperties => {
+                if let Some(c) = focus
+                    && let Some(cl) = mt.clip(c)
+                {
+                    let sr = f64::from(mt.rate().max(1));
+                    let ratio = if cl.stretch.is_finite() && cl.stretch > 0.0 { cl.stretch } else { 1.0 };
+                    self.stretch_props = Some(StretchPropsForm { clip: c, ratio_pct: ratio * 100.0, base_secs: (cl.length as f64 / sr) / ratio });
                 }
             }
             MtCmd::SelectAll => {
@@ -763,9 +1048,14 @@ impl MtView {
                     }
                 }
             }
+            MtCmd::InsertSilence => {
+                let Some(to) = self.target_track() else { return Err("add an audio track first".into()) };
+                let at = self.mt.as_ref().map_or(0.0, Multitrack::playhead_seconds);
+                self.silence_insert = Some(SilenceInsertForm { track: to, at_secs: at, duration_secs: 1.0 });
+            }
             MtCmd::InsertFiles => {
                 let Some(to) = self.target_track() else { return Err("add an audio track first".into()) };
-                let at = self.mt.as_ref().map_or(0.0, |m| m.playhead_seconds());
+                let at = self.mt.as_ref().map_or(0.0, Multitrack::playhead_seconds);
                 if let Some(paths) = rfd::FileDialog::new()
                     .add_filter("Audio", &["wav", "wave", "bwf", "aif", "aiff", "flac", "mp3", "ogg", "m4a", "caf"])
                     .pick_files()
@@ -781,11 +1071,40 @@ impl MtView {
                 let Some(to) = self.target_track() else { return Err("add an audio track first".into()) };
                 let Some(mt) = self.mt.as_mut() else { return Ok(()) };
                 let at = mt.playhead_seconds();
-                mt.add_clip_document(to, d, at).map_err(e)?;
+                let cid = mt.add_clip_document(to, d, at).map_err(e)?;
+                mt.bring_clips_to_front(&[cid]);
             }
-            MtCmd::AddCueMarker => {
-                mt.add_marker_at_playhead().map_err(e)?;
+            MtCmd::InsertOpenEntry(idx) => {
+                let Some(to) = self.target_track() else { return Err("add an audio track first".into()) };
+                let at = self.mt.as_ref().map_or(0.0, Multitrack::playhead_seconds);
+                if let Some(entry) = self.last_open_files.get(idx).cloned() {
+                    if let Some(path) = entry.path.filter(|p| p.is_file()) {
+                        self.checkpoint();
+                        let r = self.insert_files_on_tracks_at(&[path], Some((to, at)));
+                        self.drop_checkpoint_if_unchanged();
+                        r?;
+                    } else if let Some(doc_idx) = entry.doc_idx {
+                        self.request = Some(MtRequest::InsertOpenDoc { doc_idx, track: to, at_secs: at });
+                    }
+                }
             }
+            MtCmd::AddMarker(mk) => match mk {
+                MtMarkerKind::Cue => {
+                    mt.add_marker_at_playhead().map_err(e)?;
+                }
+                MtMarkerKind::Subclip => {
+                    let (a, b) = sel_range.unwrap_or((ph, ph + i64::from(rate.hz())));
+                    mt.add_typed_marker("subclip", "Subclip", a, b).map_err(e)?;
+                }
+                MtMarkerKind::CdTrack => {
+                    let (a, b) = sel_range.unwrap_or((ph, ph));
+                    mt.add_typed_marker("cd_track", "CD Track", a, b).map_err(e)?;
+                }
+                MtMarkerKind::CartTimer => {
+                    let (a, b) = sel_range.unwrap_or((ph, ph));
+                    mt.add_typed_marker("cart_timer", "Cart Timer", a, b).map_err(e)?;
+                }
+            },
             MtCmd::Mixdown(scope) | MtCmd::ExportMixdown(scope) => {
                 let export = matches!(cmd, MtCmd::ExportMixdown(_));
                 let (selected_only, range) = match scope {
@@ -827,7 +1146,7 @@ impl MtView {
         Ok(())
     }
 
-    /// The Session Properties and Add Tracks dialogs, while open.
+    /// All Multitrack modal and inline dialogs while open.
     pub(crate) fn menu_dialogs(&mut self, ctx: &egui::Context) {
         if let Some(mut f) = self.session_props.take() {
             let (rate, bits) = self.mt.as_ref().map_or((0, 0), |m| (m.rate(), wavcraft_core::multitrack::bits_of(m.session.bit_depth)));
@@ -924,6 +1243,196 @@ impl MtView {
                 self.add_tracks = Some(f);
             }
         }
+        if let Some(mut f) = self.match_loudness.take() {
+            let (mut keep, mut ok, mut cancel) = (true, false, false);
+            egui::Window::new("Match Clip Loudness").collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
+                ui.label(format!("Adjust clip gain of {} selected clip(s) to target integrated loudness:", f.clips.len()));
+                ui.horizontal(|ui| {
+                    ui.label("Target Loudness:");
+                    ui.add(egui::DragValue::new(&mut f.target_lufs).range(-40.0..=-6.0).speed(0.1).fixed_decimals(1).suffix(" LUFS"));
+                });
+                ui.horizontal(|ui| {
+                    ok = ui.button("OK").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if ok {
+                self.checkpoint();
+                let r = self.mt.as_mut().map(|m| m.match_clips_loudness(&f.clips, f.target_lufs));
+                self.drop_checkpoint_if_unchanged();
+                match r {
+                    Some(Err(e)) => self.message = Some(e.to_string()),
+                    _ => self.message = None,
+                }
+            } else if keep && !cancel && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.match_loudness = Some(f);
+            }
+        }
+        if let Some(mut f) = self.silence_insert.take() {
+            let (mut keep, mut ok, mut cancel) = (true, false, false);
+            egui::Window::new("Insert Silence").collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Duration:");
+                    ui.add(egui::DragValue::new(&mut f.duration_secs).range(0.01..=3600.0).speed(0.1).fixed_decimals(2).suffix(" s"));
+                });
+                ui.horizontal(|ui| {
+                    ok = ui.button("OK").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if ok {
+                self.checkpoint();
+                let r = self.mt.as_mut().map(|m| m.add_silence_clip(f.track, f.at_secs, f.duration_secs));
+                self.drop_checkpoint_if_unchanged();
+                match r {
+                    Some(Ok(cid)) => {
+                        self.select_clips(vec![cid]);
+                        self.message = None;
+                    }
+                    Some(Err(e)) => self.message = Some(e.to_string()),
+                    None => {}
+                }
+            } else if keep && !cancel && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.silence_insert = Some(f);
+            }
+        }
+        if let Some(mut f) = self.stretch_props.take() {
+            let (mut keep, mut ok, mut cancel) = (true, false, false);
+            egui::Window::new("Stretch Properties").collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
+                egui::Grid::new("stretch-props").num_columns(2).show(ui, |ui| {
+                    ui.label("Stretch Ratio:");
+                    ui.add(egui::DragValue::new(&mut f.ratio_pct).range(25.0..=400.0).speed(0.5).fixed_decimals(1).suffix(" %"));
+                    ui.end_row();
+                    ui.label("New Duration:");
+                    let mut dur = (f.base_secs * (f.ratio_pct / 100.0)).max(0.01);
+                    if ui.add(egui::DragValue::new(&mut dur).range(0.01..=36000.0).speed(0.05).fixed_decimals(3).suffix(" s")).changed()
+                        && f.base_secs > 0.001
+                    {
+                        f.ratio_pct = ((dur / f.base_secs) * 100.0).clamp(25.0, 400.0);
+                    }
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    ok = ui.button("OK").clicked();
+                    if ui.button("Reset (100%)").clicked() {
+                        f.ratio_pct = 100.0;
+                    }
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if ok {
+                self.checkpoint();
+                let r = self.mt.as_mut().map(|m| m.set_clip_stretch(f.clip, f.ratio_pct / 100.0));
+                self.drop_checkpoint_if_unchanged();
+                match r {
+                    Some(Err(e)) => self.message = Some(e.to_string()),
+                    _ => self.message = None,
+                }
+            } else if keep && !cancel && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.stretch_props = Some(f);
+            }
+        }
+        if let Some(mut f) = self.clip_color.take() {
+            let (mut keep, mut ok, mut reset_track, mut cancel) = (true, false, false, false);
+            egui::Window::new("Clip / Group Color").collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
+                let mut c32 = crate::theme::rgb(f.rgb[0], f.rgb[1], f.rgb[2]);
+                egui::color_picker::color_picker_color32(ui, &mut c32, egui::color_picker::Alpha::Opaque);
+                f.rgb = [c32.r(), c32.g(), c32.b()];
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (name, rgb) in wavcraft_core::multitrack::track_info::palette() {
+                        let col = crate::theme::rgb(rgb[0], rgb[1], rgb[2]);
+                        if ui.add_sized([20.0, 18.0], egui::Button::new("").fill(col)).on_hover_text(*name).clicked() {
+                            f.rgb = *rgb;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ok = ui.button("OK").clicked();
+                    reset_track = ui.button("Track Color").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if ok || reset_track {
+                self.checkpoint();
+                let next_col = if reset_track { None } else { Some(f.rgb) };
+                if let Some(m) = self.mt.as_mut() {
+                    for c in &f.clips {
+                        if let Some(cl) = m.session.find_clip_mut(*c) {
+                            cl.color = next_col;
+                        }
+                    }
+                }
+                self.drop_checkpoint_if_unchanged();
+            } else if keep && !cancel && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.clip_color = Some(f);
+            }
+        }
+        if let Some(mut f) = self.inline_rename.take() {
+            let (mut keep, mut commit, mut cancel) = (true, false, false);
+            egui::Window::new("Rename Clip").collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
+                let ed = ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(220.0));
+                if f.focus {
+                    ed.request_focus();
+                    f.focus = false;
+                }
+                if ed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                ui.horizontal(|ui| {
+                    commit |= ui.button("OK").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if commit {
+                let trimmed = f.name.trim().to_string();
+                if !trimmed.is_empty() {
+                    self.checkpoint();
+                    if let Some(m) = self.mt.as_mut()
+                        && let Some(cl) = m.session.find_clip_mut(f.clip)
+                    {
+                        cl.name = trimmed;
+                    }
+                    self.drop_checkpoint_if_unchanged();
+                }
+            } else if keep && !cancel && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.inline_rename = Some(f);
+            }
+        }
+        if let Some(mut f) = self.inline_gain.take() {
+            let (mut keep, mut close) = (true, false);
+            egui::Window::new("Clip Gain").collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
+                let prev = f.gain_db;
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut f.gain_db, -60.0..=24.0).suffix(" dB").fixed_decimals(1));
+                    if ui.small_button("0 dB").clicked() {
+                        f.gain_db = 0.0;
+                    }
+                });
+                if (f.gain_db - prev).abs() > 1e-4 {
+                    if !f.checkpointed {
+                        self.checkpoint();
+                        f.checkpointed = true;
+                    }
+                    if let Some(m) = self.mt.as_mut() {
+                        for cid in &f.clips {
+                            if let Some(cl) = m.session.find_clip_mut(*cid) {
+                                cl.gain_db = f.gain_db;
+                            }
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    close = ui.button("Done").clicked();
+                });
+            });
+            if keep && !close && !ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
+                self.inline_gain = Some(f);
+            } else if f.checkpointed {
+                self.drop_checkpoint_if_unchanged();
+            }
+        }
     }
 }
 
@@ -933,21 +1442,23 @@ pub(crate) fn facts(c: &Clip, playhead: i64, sel: Range) -> ClipFacts {
         audio: c.is_audio(),
         muted: c.muted,
         locked: c.time_locked,
+        looped: c.loop_id.is_some(),
+        stretched: (c.stretch - 1.0).abs() > 1e-4,
         grouped: c.group.is_some(),
         playhead_inside: c.start < playhead && c.end() > playhead,
         selection_overlaps: sel.end > sel.start && c.start < sel.end && c.end() > sel.start,
     }
 }
 
-/// Keep `session` as an undo step (`undo_gen` names the session the steps belong to: the steps of
+/// Keep `mt` as an undo step (`undo_gen` names the session the steps belong to: the steps of
 /// another session are dropped first). A new step clears redo.
-pub(crate) fn push_undo(undo: &mut Vec<Session>, redo: &mut Vec<Session>, undo_gen: &mut u64, session_gen: u64, session: &Session) {
+pub(crate) fn push_undo(undo: &mut Vec<MtSnapshot>, redo: &mut Vec<MtSnapshot>, undo_gen: &mut u64, session_gen: u64, mt: &Multitrack) {
     if *undo_gen != session_gen {
         undo.clear();
         redo.clear();
         *undo_gen = session_gen;
     }
-    undo.push(session.clone());
+    undo.push(MtSnapshot::capture(mt));
     if undo.len() > UNDO_DEPTH {
         undo.remove(0);
     }
@@ -1017,12 +1528,57 @@ mod tests {
     #[test]
     fn the_menus_grey_out_what_does_not_apply() {
         let (mut v, [x, _]) = view_with_clips();
-        let st = v.menu_state(None);
+        let st = v.menu_state(None, &[]);
         assert!(!st.clipboard && !st.time_selection && st.track_clips && st.any_clips && !st.under_playhead);
         v.sel_clips = vec![x];
         v.run_cmd(MtCmd::Copy, None);
-        assert!(v.menu_state(None).clipboard);
+        assert!(v.menu_state(None, &[]).clipboard);
         let f = v.clip_facts(x);
         assert!(f.audio && !f.playhead_inside && !f.selection_overlaps);
+    }
+
+    #[test]
+    fn undo_restores_clip_types_and_tempo_meta() {
+        let (mut v, [x, _]) = view_with_clips();
+        v.checkpoint();
+        if let Some(m) = v.mt.as_mut() {
+            let _ = m.set_clip_type(&[x], Some(AudioType::Dialogue));
+            let t = m.clip_track(x).unwrap_or_else(|| panic!("track"));
+            let _ = m.set_clip_props(t, x, &wavcraft_core::multitrack::ClipProps { bpm: Some(Some(120.0)), ..Default::default() });
+        }
+        assert_eq!(v.mt.as_ref().and_then(|m| m.clip_type(x)), Some(AudioType::Dialogue));
+        assert_eq!(v.mt.as_ref().map(|m| m.clip_tempo(x).bpm), Some(Some(120.0)));
+        assert!(v.undo());
+        assert_eq!(v.mt.as_ref().and_then(|m| m.clip_type(x)), None);
+        assert_eq!(v.mt.as_ref().map(|m| m.clip_tempo(x).bpm), Some(None));
+    }
+
+    #[test]
+    fn merge_unique_silence_nudge_and_loop_commands_work_and_undo() {
+        let (mut v, [x, y]) = view_with_clips();
+        // Nudge right
+        v.sel_clips = vec![x];
+        v.run_cmd(MtCmd::NudgeRight, None);
+        assert!(v.mt.as_ref().and_then(|m| m.clip(x)).is_some_and(|c| c.start > 0));
+        assert!(v.undo());
+        assert_eq!(v.mt.as_ref().and_then(|m| m.clip(x)).map(|c| c.start), Some(0));
+
+        // Convert to unique
+        let orig_src = v.mt.as_ref().and_then(|m| m.clip(x)).and_then(|c| c.source());
+        v.run_cmd(MtCmd::ConvertToUnique, None);
+        assert_ne!(v.mt.as_ref().and_then(|m| m.clip(x)).and_then(|c| c.source()), orig_src);
+
+        // Toggle loop
+        v.run_cmd(MtCmd::ToggleLoop, None);
+        assert!(v.mt.as_ref().is_some_and(|m| m.is_clip_looped(x)));
+        v.run_cmd(MtCmd::ToggleLoop, None);
+        assert!(v.mt.as_ref().is_some_and(|m| !m.is_clip_looped(x)));
+
+        // Merge both clips
+        v.sel_clips = vec![x, y];
+        v.run_cmd(MtCmd::MergeClips, None);
+        assert_eq!(v.mt.as_ref().map(Multitrack::clip_count), Some(1));
+        assert!(v.undo());
+        assert_eq!(v.mt.as_ref().map(Multitrack::clip_count), Some(2));
     }
 }

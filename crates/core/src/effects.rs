@@ -54,7 +54,10 @@ pub use deesser::DeEsser;
 pub use dehummer::DeHummer;
 pub use delay::Delay;
 pub use dereverb::DeReverb;
-pub use eq::{DcOffset, HighPass, LowPass, Notch, ParametricEq};
+pub use eq::{
+    DcOffset, HighPass, LowPass, Notch, PEQ_PASS_SLOPES, ParametricEq, parametric_coeffs, parametric_eq_factory_presets, parametric_eq_response_db,
+    peq,
+};
 pub use fade::{FadeIn, FadeOut};
 pub use fft_filter::FftFilter;
 pub use gain::Gain;

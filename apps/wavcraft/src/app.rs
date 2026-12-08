@@ -80,7 +80,7 @@ use crate::menus::{self, Cmd, Entry, Item, Menu};
 use crate::meters_ui::{self, MetersUi};
 use crate::mixer::MixerModel;
 use crate::mixpaste;
-use crate::multitrack_ui::{MtRequest, MtTool, MtView};
+use crate::multitrack_ui::{MtRequest, MtTool, MtView, OpenFileEntry};
 use crate::player::{Devices, Metronome, OutputChoice, Player};
 use crate::playlist_panel::PlaylistUi;
 use crate::rack_panel::{RackPanel, Request};
@@ -598,6 +598,7 @@ struct HudState {
     hidden: bool,
     only_for_selection: bool,
     drag_start_db: Option<f64>,
+    last_drag_rect: Option<Rect>,
 }
 
 /// The amplitude HUD's approximate size, used to place it on a fresh start.
@@ -969,8 +970,10 @@ pub struct WaveApp {
     studio_left_top: StudioLeftTop,
     studio_left_bottom: StudioLeftBottom,
     studio_center_tab: StudioCenterTab,
-    /// Active file drag started from the Files panel (for dragging clips directly onto Multitrack).
+    /// Active internal drag from the Files panel onto a Multitrack track.
     drag_file: Option<FileDrag>,
+    /// File path or name highlighted in the Files panel after `Reveal Clips In Files Panel`.
+    files_reveal_highlight: Option<String>,
     /// Last screen rect of the Files panel, so OS files dropped over it import into Files.
     studio_files_rect: Option<Rect>,
     /// The devices the Audio Hardware page lists (read when the dialog opens or on Refresh).
@@ -1312,6 +1315,7 @@ impl WaveApp {
             studio_left_bottom: StudioLeftBottom::Rack,
             studio_center_tab: StudioCenterTab::Editor,
             drag_file: None,
+            files_reveal_highlight: None,
             studio_files_rect: None,
             devices: Devices::default(),
             devices_rx: None,
@@ -2834,14 +2838,62 @@ impl WaveApp {
         self.opening = None;
     }
 
-    /// What a Multitrack menu asked the app for (a mixdown into a new file, then maybe Export).
+    /// What a Multitrack menu or track header asked the app for (mixdown, reveal in Files panel,
+    /// focus Effects Rack, insert open document, or edit a Clip Effects Rack slot).
     fn take_mt_request(&mut self, ctx: &egui::Context) {
-        let Some(MtRequest::Mixdown { selected_only, range, export }) = self.mtv.request.take() else { return };
-        let norm = self.mtv.mix_normalize.then_some(-1.0);
-        match self.start_mixdown_range(selected_only, range, norm, ctx) {
-            Ok(()) => (self.wave_after_open, self.export_after_open) = (true, export),
-            Err(e) => self.error = Some(e),
+        let Some(req) = self.mtv.request.take() else { return };
+        match req {
+            MtRequest::Mixdown { selected_only, range, export } => {
+                let norm = self.mtv.mix_normalize.then_some(-1.0);
+                match self.start_mixdown_range(selected_only, range, norm, ctx) {
+                    Ok(()) => (self.wave_after_open, self.export_after_open) = (true, export),
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            MtRequest::RevealInFiles(key) => {
+                self.studio_left_top = StudioLeftTop::Files;
+                self.set_panel("files", true);
+                let path = PathBuf::from(&key);
+                if path.is_file() {
+                    let _ = self.import_file(path);
+                }
+                if !self.files.filter.is_empty() && !key.to_ascii_lowercase().contains(&self.files.filter.to_ascii_lowercase()) {
+                    self.files.filter.clear();
+                }
+                self.files_reveal_highlight = Some(key);
+            }
+            MtRequest::FocusEffectsRack => {
+                self.studio_left_bottom = StudioLeftBottom::Rack;
+                self.set_panel("rack", true);
+            }
+            MtRequest::InsertOpenDoc { doc_idx, track, at_secs } => {
+                let doc = match self.docs.locate(doc_idx) {
+                    Where::Current => self.doc.clone(),
+                    Where::Parked(p) => self.docs.parked().get(p).and_then(|s| s.doc.clone()),
+                };
+                if let Some(d) = doc
+                    && let Err(e) = self.mtv.insert_document_at(&d, Some((track, at_secs)))
+                {
+                    self.error = Some(e);
+                }
+            }
+            MtRequest::OpenClipRackSlot(slot) => {
+                self.stop_effect_preview();
+                self.effect_dialog = self.mtv.clip_rack_dialog_for(slot);
+            }
         }
+    }
+
+    /// Snapshot of all open and imported files for Multitrack's `Insert > Files` submenu.
+    fn mt_open_file_entries(&self) -> Vec<OpenFileEntry> {
+        self.file_rows()
+            .into_iter()
+            .map(|r| OpenFileEntry {
+                name: r.name,
+                path: (!r.path.is_empty()).then(|| PathBuf::from(r.path)),
+                doc_idx: (!r.imported).then_some(r.doc),
+            })
+            .collect()
     }
 
     /// Insert › Audio from File…: pick a file, then [`insert_file`](Self::insert_file).
@@ -3846,7 +3898,11 @@ impl WaveApp {
                         ui.end_row();
                         continue;
                     }
-                    let on = !r.imported && r.doc == cur;
+                    let revealed = self
+                        .files_reveal_highlight
+                        .as_deref()
+                        .is_some_and(|k| (!r.path.is_empty() && r.path.eq_ignore_ascii_case(k)) || r.name.eq_ignore_ascii_case(k));
+                    let on = (!r.imported && r.doc == cur) || revealed;
                     if r.imported {
                         ui.label("");
                     } else if ui.small_button(if self.files.is_expanded(r) { "▾" } else { "▸" }).on_hover_text("Show the channels").clicked() {
@@ -4511,9 +4567,13 @@ impl WaveApp {
                 }
             }
             "rack" => {
-                let can_apply = self.editor.is_some() && self.saving.is_none() && self.running.is_none();
-                let playing = self.player.is_playing();
-                self.rack.show(ui, playing, can_apply);
+                if self.mtv.show {
+                    self.mtv.rack_ui(ui);
+                } else {
+                    let can_apply = self.editor.is_some() && self.saving.is_none() && self.running.is_none();
+                    let playing = self.player.is_playing();
+                    self.rack.show(ui, playing, can_apply);
+                }
             }
             _ => {}
         }
@@ -4648,6 +4708,7 @@ impl WaveApp {
         }
         self.new_session_dialog(&ctx);
         self.mtv.props_ui(&ctx);
+        self.mtv.rack_windows(&ctx);
         self.take_mt_request(&ctx);
         if let Some((track, i)) = self.mtv.edit_request.take() {
             let r = self.edit_clip_source(track, i, &ctx);
@@ -4671,11 +4732,21 @@ impl WaveApp {
         self.hover_next = None;
 
         // Left column: stacked two-pane sidebar (no right dock) separated by dark panel gutter.
+        // Strictly bounded by size_range so content (e.g. Effects Rack slots or wide file paths)
+        // can never expand the sidebar over the editor.
+        let total_w = ui.available_width();
+        let min_left_w = m.float_min_width;
+        let max_left_w = (total_w * 0.45).max(m.studio_left_width).min((total_w - m.float_min_width).max(m.float_min_width));
         let gutter_stroke = Stroke::new(m.space_xs, theme::pal().well);
         let left_frame = egui::Frame::NONE.fill(ui.visuals().panel_fill).stroke(gutter_stroke).inner_margin(egui::Margin::symmetric(6, 4));
-        egui::Panel::left("studio-left").frame(left_frame).resizable(true).default_size(m.studio_left_width).show(ui, |ui| {
-            self.studio_left_panel(ui);
-        });
+        egui::Panel::left("studio-left")
+            .frame(left_frame)
+            .resizable(true)
+            .default_size(m.studio_left_width)
+            .size_range(min_left_w..=max_left_w)
+            .show(ui, |ui| {
+                self.studio_left_panel(ui);
+            });
 
         // Main center-right area: Editor/Mixer tabs at top, Transport + Levels/Selection at bottom.
         let panel_bg = egui::Frame::NONE.fill(theme::pal().well).inner_margin(egui::Margin::same(1));
@@ -4746,12 +4817,14 @@ impl WaveApp {
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui.visuals().panel_fill)).show(ui, |ui| {
                 if self.studio_center_tab == StudioCenterTab::Mixer && v1::offered(Feature::Multitrack) {
                     self.mixer.show(ui, self.mtv.mt.as_mut().map(|mt| &mut mt.session));
+                    self.mtv.sync_live_playback();
                 } else if self.cdv.show {
                     let current = self.editor.as_ref().map(|e| e.history.current().clone());
                     let (name, sessions) = (self.doc.as_ref().map(|d| d.name()).unwrap_or_default(), self.sessions.path.clone());
                     self.cdv.ui(ui, current, &name, &sessions);
                 } else if self.mtv.show {
-                    self.mtv.ui(ui, self.doc.as_ref());
+                    let open_files = self.mt_open_file_entries();
+                    self.mtv.ui(ui, self.doc.as_ref(), &open_files, self.settings.snap.enabled);
                 } else {
                     egui::Panel::top("studio-wave-nav").show(ui, |ui| self.navigator(ui));
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
@@ -4800,14 +4873,27 @@ impl WaveApp {
             }
             ui.separator();
             if self.mtv.show {
-                // The Multitrack Editor's tools, as Audition's: Move (V) and Time Selection (T).
+                // The Multitrack Editor's tools: Move (V), Razor (R), Slip (Y), Time Selection (T), Marquee.
                 if studio_toggle(ui, self.mtv.tool == MtTool::Move, "Move (V)", "Move Tool: drag clips in time and between tracks").clicked() {
                     self.mtv.tool = MtTool::Move;
+                }
+                if studio_toggle(ui, self.mtv.tool == MtTool::Razor, "Razor (R)", "Razor Tool: click a clip to split (Shift+click splits all tracks)")
+                    .clicked()
+                {
+                    self.mtv.tool = MtTool::Razor;
+                }
+                if studio_toggle(ui, self.mtv.tool == MtTool::Slip, "Slip (Y)", "Slip Tool: drag inside a clip to shift its audio offset").clicked() {
+                    self.mtv.tool = MtTool::Slip;
                 }
                 if studio_toggle(ui, self.mtv.tool == MtTool::TimeSelection, "Time Selection (T)", "Time Selection Tool: drag to select time")
                     .clicked()
                 {
                     self.mtv.tool = MtTool::TimeSelection;
+                }
+                if studio_toggle(ui, self.mtv.tool == MtTool::Marquee, "Marquee", "Marquee Tool: drag a box across tracks to select clips and time")
+                    .clicked()
+                {
+                    self.mtv.tool = MtTool::Marquee;
                 }
             } else {
                 for (tool, label) in labels {
@@ -4954,9 +5040,13 @@ impl WaveApp {
         ui.separator();
         egui::ScrollArea::vertical().id_salt("studio-left-bottom-scroll").auto_shrink([false, false]).show(ui, |ui| match self.studio_left_bottom {
             StudioLeftBottom::Rack => {
-                let can_apply = self.editor.is_some() && self.saving.is_none() && self.running.is_none();
-                let playing = self.player.is_playing();
-                self.rack.show(ui, playing, can_apply);
+                if self.mtv.show {
+                    self.mtv.rack_ui(ui);
+                } else {
+                    let can_apply = self.editor.is_some() && self.saving.is_none() && self.running.is_none();
+                    let playing = self.player.is_playing();
+                    self.rack.show(ui, playing, can_apply);
+                }
             }
             StudioLeftBottom::Markers => self.markers_panel(ui),
             StudioLeftBottom::Properties => self.properties_panel(ui),
@@ -8217,6 +8307,12 @@ impl WaveApp {
             // Opened from the rack: keep the settings in the slot, run nothing.
             if ok {
                 self.rack.set_slot_params(slot, dialog.index, dialog.values);
+            }
+            return Ok(false);
+        }
+        if let Some(slot) = dialog.mt_clip_rack_slot {
+            if ok {
+                self.mtv.set_clip_rack_slot_params(slot, dialog.index, dialog.values);
             }
             return Ok(false);
         }
@@ -12554,7 +12650,20 @@ impl WaveApp {
                     }
                 });
             }
-            // Audition's order: File, Edit, Multitrack, Effects, Favorites, View, Window, Help.
+            if v1::offered(Feature::Multitrack) && self.mtv.show {
+                let has_sel = self.mtv.has_selected_clips();
+                ui.menu_button("Clip", |ui| {
+                    if ui.add_enabled(has_sel, egui::Button::new("Nudge Left").shortcut_text("Alt+Left")).clicked() {
+                        self.mtv.nudge_selected(false);
+                        ui.close();
+                    }
+                    if ui.add_enabled(has_sel, egui::Button::new("Nudge Right").shortcut_text("Alt+Right")).clicked() {
+                        self.mtv.nudge_selected(true);
+                        ui.close();
+                    }
+                });
+            }
+            // Audition's order: File, Edit, Multitrack, Clip, Effects, Favorites, View, Window, Help.
             ui.menu_button(menus::bar::EFFECTS.label(), |ui| self.effects_menu(ui));
             ui.menu_button(menus::bar::FAVORITES.label(), |ui| self.favorites_menu(ui));
             ui.menu_button(menus::bar::VIEW.label(), |ui| {
@@ -13114,8 +13223,17 @@ impl WaveApp {
                 if ui.selectable_label(self.mtv.tool == MtTool::Move, "Move (V)").clicked() {
                     self.mtv.tool = MtTool::Move;
                 }
+                if ui.selectable_label(self.mtv.tool == MtTool::Razor, "Razor (R)").clicked() {
+                    self.mtv.tool = MtTool::Razor;
+                }
+                if ui.selectable_label(self.mtv.tool == MtTool::Slip, "Slip (Y)").clicked() {
+                    self.mtv.tool = MtTool::Slip;
+                }
                 if ui.selectable_label(self.mtv.tool == MtTool::TimeSelection, "Time Selection (T)").clicked() {
                     self.mtv.tool = MtTool::TimeSelection;
+                }
+                if ui.selectable_label(self.mtv.tool == MtTool::Marquee, "Marquee").clicked() {
+                    self.mtv.tool = MtTool::Marquee;
                 }
                 return;
             }
@@ -13175,9 +13293,12 @@ impl WaveApp {
         if self.settings.layout_style == settings::LayoutStyle::Studio {
             default_pos.x += theme::metrics().amp_ruler_width + theme::metrics().space_m;
         }
-        egui::Area::new(egui::Id::new("amplitude-hud")).default_pos(default_pos).movable(!self.hud.pinned).order(egui::Order::Foreground).show(
-            ctx,
-            |ui| {
+        let mut apply_hud_gain: Option<f64> = None;
+        egui::Area::new(egui::Id::new("amplitude-hud"))
+            .default_pos(default_pos)
+            .movable(!self.hud.pinned && self.hud.drag_start_db.is_none())
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     if self.settings.layout_style == settings::LayoutStyle::Studio {
                         ui.horizontal(|ui| {
@@ -13186,18 +13307,28 @@ impl WaveApp {
                                     egui::Label::new(
                                         egui::RichText::new(format!("{:+.1} dB", self.hud.gain_db)).monospace().color(theme::pal().accent),
                                     )
-                                    .sense(Sense::drag()),
+                                    .selectable(false)
+                                    .sense(Sense::click_and_drag()),
                                 )
-                                .on_hover_text("Drag vertically to adjust clip gain");
+                                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                                .on_hover_text("Drag left or right to adjust amplitude (double-click to reset)");
+                            self.hud.last_drag_rect = Some(drag.rect);
                             if drag.drag_started() {
                                 self.hud.drag_start_db = Some(self.hud.gain_db);
                             }
                             if drag.dragged() {
-                                let start = self.hud.drag_start_db.unwrap_or(self.hud.gain_db);
-                                self.hud.gain_db = actions::hud_drag_gain_db(start, -f64::from(drag.drag_delta().y));
+                                let delta_px = f64::from(drag.drag_delta().x) - f64::from(drag.drag_delta().y);
+                                self.hud.gain_db = actions::hud_drag_gain_db(self.hud.gain_db, delta_px);
                             }
                             if drag.drag_stopped() {
                                 self.hud.drag_start_db = None;
+                                if self.hud.gain_db.abs() >= 0.05 {
+                                    apply_hud_gain = Some(self.hud.gain_db);
+                                }
+                                self.hud.gain_db = 0.0;
+                            }
+                            if drag.double_clicked() {
+                                self.hud.gain_db = 0.0;
                             }
                             if ui.small_button(if self.hud.pinned { "Unpin" } else { "Pin" }).clicked() {
                                 self.hud.pinned = !self.hud.pinned;
@@ -13216,22 +13347,36 @@ impl WaveApp {
                                 self.hud.hidden = true;
                             }
                         });
-                        let drag = ui.add(egui::Label::new("Drag vertically to change").sense(Sense::drag()));
+                        let drag = ui
+                            .add(egui::Label::new("Drag left/right or up/down to change").selectable(false).sense(Sense::click_and_drag()))
+                            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
                         if drag.drag_started() {
                             self.hud.drag_start_db = Some(self.hud.gain_db);
                         }
                         if drag.dragged() {
-                            let start = self.hud.drag_start_db.unwrap_or(self.hud.gain_db);
-                            self.hud.gain_db = actions::hud_drag_gain_db(start, -f64::from(drag.drag_delta().y));
+                            let delta_px = f64::from(drag.drag_delta().x) - f64::from(drag.drag_delta().y);
+                            self.hud.gain_db = actions::hud_drag_gain_db(self.hud.gain_db, delta_px);
                         }
                         if drag.drag_stopped() {
                             self.hud.drag_start_db = None;
+                            if self.hud.gain_db.abs() >= 0.05 {
+                                apply_hud_gain = Some(self.hud.gain_db);
+                            }
+                            self.hud.gain_db = 0.0;
+                        }
+                        if drag.double_clicked() {
+                            self.hud.gain_db = 0.0;
                         }
                         ui.checkbox(&mut self.hud.only_for_selection, "Show only for selections");
                     }
                 });
-            },
-        );
+            });
+        if let Some(db) = apply_hud_gain
+            && let Some(idx) = wavcraft_core::effects::all().iter().position(|e| e.id() == "gain")
+            && let Ok(idx) = u16::try_from(idx)
+        {
+            let _ = self.run_effect(idx, vec![db], ctx);
+        }
     }
 
     /// Whether an editor display (waveform, spectral) is drawn: shown, and not hidden by another
@@ -14059,10 +14204,18 @@ impl WaveApp {
                     };
                     // On the selection's light ground the waveform is drawn dark.
                     let on_ground = if lit { theme::rgb(br / 4 + 8, bg / 4 + 8, bb / 4 + 8) } else { theme::rgba(br / 4, bg / 4, bb / 4, 110) };
+                    let hud_preview_scale = if self.hud.drag_start_db.is_some() && self.hud.gain_db.abs() > 1e-3 {
+                        10f32.powf(self.hud.gain_db as f32 / 20.0)
+                    } else {
+                        1.0
+                    };
+                    let has_sel = !self.selection.is_empty();
                     for (i, (lo, hi)) in doc.waveform_columns(ch, start, end, cols).into_iter().enumerate() {
                         let x = display::column_x(lane.left(), i, ppp);
-                        let (top, bottom) = (mid - (hi * zoom).clamp(-1.0, 1.0) * half, mid - (lo * zoom).clamp(-1.0, 1.0) * half);
-                        let colour = if lane_sel.is_some_and(|(a, b)| x >= a && x <= b) { on_ground } else { wave_color };
+                        let in_sel = lane_sel.is_some_and(|(a, b)| x >= a && x <= b);
+                        let amp = if lit && (!has_sel || in_sel) { zoom * hud_preview_scale } else { zoom };
+                        let (top, bottom) = (mid - (hi * amp).clamp(-1.0, 1.0) * half, mid - (lo * amp).clamp(-1.0, 1.0) * half);
+                        let colour = if in_sel { on_ground } else { wave_color };
                         painter.line_segment([pos2(x, top.min(bottom - hair)), pos2(x, bottom)], Stroke::new(hair, colour));
                     }
                 }
@@ -14573,13 +14726,13 @@ impl eframe::App for WaveApp {
                 let res = if let Some(path) = drag.path {
                     self.mtv.insert_files_on_tracks_at(&[path], Some(target))
                 } else if let Some(idx) = drag.doc_idx {
-                    if idx == self.docs.current() {
-                        match self.doc.as_ref() {
-                            Some(d) => self.mtv.insert_document_at(d, Some(target)),
-                            None => Err("no open audio document".to_string()),
-                        }
-                    } else {
-                        Err("activate or save the file before dragging it into Multitrack".to_string())
+                    let doc = match self.docs.locate(idx) {
+                        Where::Current => self.doc.clone(),
+                        Where::Parked(p) => self.docs.parked().get(p).and_then(|s| s.doc.clone()),
+                    };
+                    match doc.as_ref() {
+                        Some(d) => self.mtv.insert_document_at(d, Some(target)),
+                        None => Err("no open audio document".to_string()),
                     }
                 } else {
                     Ok(())
@@ -14698,6 +14851,7 @@ impl eframe::App for WaveApp {
             }
             self.new_session_dialog(&ctx);
             self.mtv.props_ui(&ctx);
+            self.mtv.rack_windows(&ctx);
             self.take_mt_request(&ctx);
             if let Some((track, i)) = self.mtv.edit_request.take() {
                 let r = self.edit_clip_source(track, i, &ctx);
@@ -14746,7 +14900,8 @@ impl eframe::App for WaveApp {
                         let (name, sessions) = (self.doc.as_ref().map(|d| d.name()).unwrap_or_default(), self.sessions.path.clone());
                         self.cdv.ui(ui, current, &name, &sessions);
                     } else if self.mtv.show {
-                        self.mtv.ui(ui, self.doc.as_ref());
+                        let open_files = self.mt_open_file_entries();
+                        self.mtv.ui(ui, self.doc.as_ref(), &open_files, self.settings.snap.enabled);
                     } else {
                         self.editor(ui);
                         // The divider or the display options changed: save once the pointer is up.
@@ -16318,3 +16473,7 @@ mod issue1594_tests;
 #[cfg(test)]
 #[path = "k3_4_check_nav_tests.rs"]
 mod k3_4_check_nav_tests;
+
+#[cfg(test)]
+#[path = "pr4_parity_tests.rs"]
+mod pr4_parity_tests;

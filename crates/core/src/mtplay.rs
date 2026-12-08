@@ -12,15 +12,17 @@
 //!   the session through the mix engine at real time and throws the samples away, so position,
 //!   stop and underrun counts behave as with a device. It never opens any audio device.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use soundcraft_mix::{DEFAULT_RING_FRAMES, MixEngine, ReadAheadSource, main_channels, mark_audio_thread};
 use soundcraft_model::time::{Range, Samples};
-use soundcraft_model::{AutomationMode, SampleSource, Session, TrackKind};
+use soundcraft_model::{AutomationMode, SampleSource, Session, SourceAudio, SourceId, TrackKind};
 
 use crate::multitrack::Multitrack;
+use crate::multitrack::clip_ops::prepare_render_session;
 
 /// The block the silent transport renders at a time (frames).
 pub const SILENT_BLOCK: usize = 512;
@@ -29,13 +31,10 @@ pub const SILENT_BLOCK: usize = 512;
 /// the calling thread: sources are read directly, not through read-ahead.
 pub fn render(mt: &Multitrack, start: Samples, frames: usize) -> Vec<Vec<f32>> {
     let range = Range::new(start, start + frames as i64);
-    if mt.session.tracks.iter().any(|t| t.kind == TrackKind::Master && t.mixer.mute) {
-        let mut session = mt.session.clone();
-        apply_master_mute(&mut session);
-        soundcraft_mix::render_range(&session, range, 1024)
-    } else {
-        soundcraft_mix::render_range(&mt.session, range, 1024)
-    }
+    let mut session = mt.session.clone();
+    prepare_render_session(&mut session);
+    apply_master_mute(&mut session);
+    soundcraft_mix::render_range(&session, range, 1024)
 }
 
 // The engine's master block reads only volume_db_at. Disable automation so it cannot
@@ -52,21 +51,36 @@ fn apply_master_mute(session: &mut Session) {
 /// The session as the audio thread plays it, with the read-ahead sources it holds.
 pub struct PlaybackSession {
     pub session: Arc<Session>,
-    readers: Vec<Arc<ReadAheadSource>>,
+    readers: HashMap<SourceId, (Option<Arc<SourceAudio>>, Arc<ReadAheadSource>)>,
 }
 
 impl PlaybackSession {
     /// A snapshot of `mt` with every audio source behind a `ReadAheadSource`.
     pub fn new(mt: &Multitrack) -> PlaybackSession {
+        PlaybackSession::new_reusing(mt, None)
+    }
+
+    /// Like [`PlaybackSession::new`], reusing existing [`ReadAheadSource`] workers from `prev` for
+    /// unchanged audio buffers so live playback hot-swaps spawn zero new threads during edits.
+    pub fn new_reusing(mt: &Multitrack, prev: Option<&PlaybackSession>) -> PlaybackSession {
         let mut session = mt.session.clone();
+        prepare_render_session(&mut session);
         apply_master_mute(&mut session);
-        let mut readers = Vec::new();
+        let mut readers = HashMap::new();
         let ids: Vec<_> = session.pool.ids().collect();
         for id in ids {
-            if let Some(src) = session.pool.get_source(id) {
+            let ram = session.pool.get(id).cloned();
+            let reused = prev.and_then(|p| p.readers.get(&id)).and_then(|(old_ram, ra)| match (&ram, old_ram) {
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => Some(Arc::clone(ra)),
+                _ => None,
+            });
+            if let Some(ra) = reused {
+                session.pool.insert_stream(id, Arc::clone(&ra) as Arc<dyn SampleSource>);
+                readers.insert(id, (ram, ra));
+            } else if let Some(src) = session.pool.get_source(id) {
                 let ra = Arc::new(ReadAheadSource::new(src, DEFAULT_RING_FRAMES));
                 session.pool.insert_stream(id, Arc::clone(&ra) as Arc<dyn SampleSource>);
-                readers.push(ra);
+                readers.insert(id, (ram, ra));
             }
         }
         PlaybackSession { session: Arc::new(session), readers }
@@ -74,7 +88,7 @@ impl PlaybackSession {
 
     /// Audio-thread reads that came up short, over all sources.
     pub fn underruns(&self) -> u64 {
-        self.readers.iter().map(|r| r.underruns()).sum()
+        self.readers.values().map(|(_, r)| r.underruns()).sum()
     }
 
     /// The session's rate in Hz.
@@ -88,6 +102,8 @@ struct Shared {
     playing: AtomicBool,
     /// Set by `play`: the start position and a fresh clock reference.
     restart: AtomicBool,
+    /// Set by `update_session`: hot-swap the session snapshot without resetting the playhead clock.
+    swap_live: AtomicBool,
     quit: AtomicBool,
 }
 
@@ -104,6 +120,7 @@ impl SilentPlayer {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
             restart: AtomicBool::new(false),
+            swap_live: AtomicBool::new(false),
             quit: AtomicBool::new(false),
         });
         let snapshot = Arc::new(Mutex::new(ps));
@@ -115,6 +132,12 @@ impl SilentPlayer {
     /// Replace the session being played (takes effect at the next `play`).
     pub fn set_session(&self, ps: Arc<PlaybackSession>) {
         *self.snapshot.lock().unwrap_or_else(PoisonError::into_inner) = ps;
+    }
+
+    /// Hot-swap the session snapshot immediately while playing without resetting the playhead.
+    pub fn update_session(&self, ps: Arc<PlaybackSession>) {
+        *self.snapshot.lock().unwrap_or_else(PoisonError::into_inner) = ps;
+        self.shared.swap_live.store(true, Ordering::SeqCst);
     }
 
     pub fn play(&self, from: Samples) {
@@ -157,12 +180,19 @@ fn run(sh: &Shared, snapshot: &Mutex<Arc<PlaybackSession>>) {
             continue;
         }
         if sh.restart.swap(false, Ordering::SeqCst) {
+            sh.swap_live.store(false, Ordering::SeqCst);
             ps = Arc::clone(&snapshot.lock().unwrap_or_else(PoisonError::into_inner));
             engine = MixEngine::new(ps.rate() as f32, SILENT_BLOCK);
             out = vec![vec![0.0; SILENT_BLOCK]; main_channels(&ps.session).max(2)];
             origin = sh.position.load(Ordering::SeqCst);
             t0 = Instant::now();
             done = 0;
+        } else if sh.swap_live.swap(false, Ordering::SeqCst) {
+            ps = Arc::clone(&snapshot.lock().unwrap_or_else(PoisonError::into_inner));
+            let ch = main_channels(&ps.session).max(2);
+            if out.len() != ch {
+                out = vec![vec![0.0; SILENT_BLOCK]; ch];
+            }
         }
         let due = (t0.elapsed().as_secs_f64() * f64::from(ps.rate())) as i64;
         while done + (SILENT_BLOCK as i64) <= due && sh.playing.load(Ordering::SeqCst) {

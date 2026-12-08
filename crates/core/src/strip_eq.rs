@@ -5,18 +5,20 @@
 //! [`ParametricEq`] in its own order, with its second bell left at 0 dB. Nothing is processed
 //! here; the effect does that.
 
-use crate::effects::{Effect, ParametricEq};
+use crate::effects::{Effect, ParametricEq, peq};
 
 /// The low shelf's frequency, in Hz.
 const LOW_HZ: f64 = 100.0;
 /// The high shelf's frequency, in Hz.
 const HIGH_HZ: f64 = 8000.0;
-/// The Parametric EQ's second bell, left as it is by default: frequency, gain (dB) and Q.
-const BELL2_HZ: f64 = 2500.0;
-const BELL2_DB: f64 = 0.0;
-const BELL2_Q: f64 = 1.0;
+/// Strip quick-EQ gain range in dB.
+const STRIP_MIN_DB: f64 = -24.0;
+const STRIP_MAX_DB: f64 = 24.0;
+/// Strip quick-EQ Q range.
+const STRIP_MIN_Q: f64 = 0.1;
+const STRIP_MAX_Q: f64 = 20.0;
 /// How many settings the Parametric EQ takes.
-const PARAM_COUNT: usize = 10;
+const PARAM_COUNT: usize = peq::COUNT;
 
 /// The strip's EQ knobs. The fields are plain numbers; [`StripEq::clamped`] and
 /// [`StripEq::to_params`] bring them into the effect's range.
@@ -30,49 +32,58 @@ pub struct StripEq {
 }
 
 impl Default for StripEq {
-    /// Flat: every gain 0 dB, the bell at 500 Hz with Q 1 (the effect's own defaults).
+    /// Flat: every gain 0 dB, the bell at 500 Hz with Q 1.
     fn default() -> Self {
         StripEq { low_db: 0.0, mid_db: 0.0, mid_hz: 500.0, mid_q: 1.0, high_db: 0.0 }
     }
 }
 
-/// `v` clamped to the range of the Parametric EQ setting `key`; NaN becomes its default.
-fn limit(key: &str, v: f64) -> f64 {
-    match ParametricEq.parameters().iter().find(|d| d.id == key) {
-        Some(d) if v.is_nan() => d.default,
-        Some(d) => v.clamp(d.min, d.max),
-        None => v,
-    }
+/// `v` clamped to `[lo, hi]`; NaN becomes `default`.
+fn clamp_or(v: f64, lo: f64, hi: f64, default: f64) -> f64 {
+    if v.is_nan() { default } else { v.clamp(lo, hi) }
 }
 
 impl StripEq {
-    /// The same knobs with every value inside the effect's range (NaN becomes the default).
+    /// The same knobs with every value inside the strip's range (NaN becomes the default).
     pub fn clamped(&self) -> StripEq {
+        let d = StripEq::default();
         StripEq {
-            low_db: limit("low_gain_db", self.low_db),
-            mid_db: limit("mid1_gain_db", self.mid_db),
-            mid_hz: limit("mid1_freq", self.mid_hz),
-            mid_q: limit("mid1_q", self.mid_q),
-            high_db: limit("high_gain_db", self.high_db),
+            low_db: clamp_or(self.low_db, STRIP_MIN_DB, STRIP_MAX_DB, d.low_db),
+            mid_db: clamp_or(self.mid_db, STRIP_MIN_DB, STRIP_MAX_DB, d.mid_db),
+            mid_hz: clamp_or(self.mid_hz, 20.0, 20000.0, d.mid_hz),
+            mid_q: clamp_or(self.mid_q, STRIP_MIN_Q, STRIP_MAX_Q, d.mid_q),
+            high_db: clamp_or(self.high_db, STRIP_MIN_DB, STRIP_MAX_DB, d.high_db),
         }
     }
 
-    /// The 10 Parametric EQ settings, in the effect's order: low shelf frequency and gain,
-    /// bell 1 frequency, gain and Q, bell 2 frequency, gain and Q, high shelf frequency and gain.
+    /// The Parametric EQ settings, in the effect's order, with all other bands flat at defaults.
     /// The knobs are clamped first, so the result always passes `effects::validate`.
     pub fn to_params(&self) -> Vec<f64> {
         let s = self.clamped();
-        vec![LOW_HZ, s.low_db, s.mid_hz, s.mid_db, s.mid_q, BELL2_HZ, BELL2_DB, BELL2_Q, HIGH_HZ, s.high_db]
+        let mut p: Vec<f64> = ParametricEq.parameters().iter().map(|d| d.default).collect();
+        p[peq::LOW_FREQ] = LOW_HZ;
+        p[peq::LOW_GAIN] = s.low_db;
+        p[peq::B1_FREQ] = s.mid_hz;
+        p[peq::B1_GAIN] = s.mid_db;
+        p[peq::B1_Q] = s.mid_q;
+        p[peq::HIGH_FREQ] = HIGH_HZ;
+        p[peq::HIGH_GAIN] = s.high_db;
+        p
     }
 
     /// The knobs behind a Parametric EQ setting list, or `None` when the list is not one this
-    /// strip can write: wrong length, a value out of range or NaN, or a shelf frequency or bell 2
-    /// setting other than the ones `to_params` writes.
+    /// strip can write: wrong length, a value out of range or NaN, or another band altered.
     pub fn from_params(params: &[f64]) -> Option<StripEq> {
         if params.len() != PARAM_COUNT {
             return None;
         }
-        let strip = StripEq { low_db: params[1], mid_db: params[3], mid_hz: params[2], mid_q: params[4], high_db: params[9] };
+        let strip = StripEq {
+            low_db: params[peq::LOW_GAIN],
+            mid_db: params[peq::B1_GAIN],
+            mid_hz: params[peq::B1_FREQ],
+            mid_q: params[peq::B1_Q],
+            high_db: params[peq::HIGH_GAIN],
+        };
         (strip.to_params() == params).then_some(strip)
     }
 
@@ -93,17 +104,20 @@ mod tests {
     }
 
     #[test]
-    fn default_is_flat_and_its_params_equal_the_effect_defaults() {
+    fn default_is_flat_and_passes_validation() {
         let strip = StripEq::default();
         assert!(strip.is_flat());
-        let defaults: Vec<f64> = ParametricEq.parameters().iter().map(|d| d.default).collect();
-        assert_eq!(strip.to_params(), defaults);
+        assert_eq!(validate(&ParametricEq, &strip.to_params()), Ok(()));
     }
 
     #[test]
     fn to_params_passes_the_effect_validation() {
-        assert_eq!(validate(&ParametricEq, &knobs().to_params()), Ok(()));
-        assert_eq!(knobs().to_params(), vec![100.0, 3.0, 1200.0, -4.5, 2.5, 2500.0, 0.0, 1.0, 8000.0, 6.0]);
+        let p = knobs().to_params();
+        assert_eq!(validate(&ParametricEq, &p), Ok(()));
+        assert_eq!(
+            (p[peq::LOW_FREQ], p[peq::LOW_GAIN], p[peq::B1_FREQ], p[peq::B1_GAIN], p[peq::B1_Q], p[peq::HIGH_FREQ], p[peq::HIGH_GAIN]),
+            (100.0, 3.0, 1200.0, -4.5, 2.5, 8000.0, 6.0)
+        );
     }
 
     #[test]
@@ -115,10 +129,12 @@ mod tests {
     #[test]
     fn values_are_clamped_to_the_effect_ranges() {
         let wild = StripEq { low_db: 99.0, mid_db: -99.0, mid_hz: 5.0, mid_q: 100.0, high_db: f64::NAN };
-        assert_eq!(wild.to_params(), vec![100.0, 24.0, 20.0, -24.0, 20.0, 2500.0, 0.0, 1.0, 8000.0, 0.0]);
+        let wp = wild.to_params();
+        assert_eq!((wp[peq::LOW_GAIN], wp[peq::B1_FREQ], wp[peq::B1_GAIN], wp[peq::B1_Q], wp[peq::HIGH_GAIN]), (24.0, 20.0, -24.0, 20.0, 0.0));
         let other = StripEq { low_db: -99.0, mid_db: 99.0, mid_hz: 99999.0, mid_q: 0.01, high_db: 30.0 };
-        assert_eq!(other.to_params(), vec![100.0, -24.0, 20000.0, 24.0, 0.1, 2500.0, 0.0, 1.0, 8000.0, 24.0]);
-        assert_eq!(validate(&ParametricEq, &wild.to_params()), Ok(()));
+        let op = other.to_params();
+        assert_eq!((op[peq::LOW_GAIN], op[peq::B1_FREQ], op[peq::B1_GAIN], op[peq::B1_Q], op[peq::HIGH_GAIN]), (-24.0, 20000.0, 24.0, 0.1, 24.0));
+        assert_eq!(validate(&ParametricEq, &wp), Ok(()));
         assert_eq!(wild.clamped().mid_q, 20.0);
     }
 
@@ -135,13 +151,13 @@ mod tests {
     #[test]
     fn from_params_refuses_settings_the_strip_cannot_write() {
         let mut bell2 = knobs().to_params();
-        bell2[6] = 3.0;
+        bell2[peq::B2_GAIN] = 3.0;
         assert_eq!(StripEq::from_params(&bell2), None);
         let mut shelf = knobs().to_params();
-        shelf[0] = 200.0;
+        shelf[peq::LOW_FREQ] = 200.0;
         assert_eq!(StripEq::from_params(&shelf), None);
         let mut out_of_range = knobs().to_params();
-        out_of_range[1] = 40.0;
+        out_of_range[peq::LOW_GAIN] = 40.0;
         assert_eq!(StripEq::from_params(&out_of_range), None);
     }
 

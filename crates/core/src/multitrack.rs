@@ -725,6 +725,23 @@ impl Multitrack {
         Ok(())
     }
 
+    pub fn set_input_monitor(&mut self, id: TrackId, on: bool) -> Result<(), MtError> {
+        let Some(t) = self.session.track_mut(id) else { return err("no such track") };
+        t.mixer.input_monitor = on;
+        Ok(())
+    }
+
+    /// Snapshot side maps (`clip_types` and `tempo_meta`) for Multitrack Undo/Redo.
+    pub fn snapshot_extras(&self) -> (HashMap<ClipId, AudioType>, BTreeMap<ClipId, ClipTempo>) {
+        (self.clip_types.clone(), self.tempo_meta.clone())
+    }
+
+    /// Restore side maps (`clip_types` and `tempo_meta`) during Multitrack Undo/Redo.
+    pub fn restore_extras(&mut self, clip_types: HashMap<ClipId, AudioType>, tempo_meta: BTreeMap<ClipId, ClipTempo>) {
+        self.clip_types = clip_types;
+        self.tempo_meta = tempo_meta;
+    }
+
     pub fn set_solo(&mut self, id: TrackId, on: bool) -> Result<(), MtError> {
         let Some(t) = self.session.track_mut(id) else { return err("no such track") };
         t.mixer.solo = on;
