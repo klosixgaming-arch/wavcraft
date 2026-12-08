@@ -10,22 +10,28 @@ audiobooks, files of one to three hours.
 **Clean room:** its behaviour is copied from Audition's published behaviour and documentation only.
 No code from Audacity (GPL) or any other GPL-family project is read or used. See [Rules](#rules).
 
-**Stage and status:** [PIPELINE.md](PIPELINE.md) and [ROADMAP.md](ROADMAP.md) (rewritten 2026-11-11); the spec is [SPEC.md](SPEC.md). The paragraph and table below are from 2026-10-12 and kept as history.
+**Stage and status:** [PIPELINE.md](PIPELINE.md) and [ROADMAP.md](ROADMAP.md); the spec is [SPEC.md](SPEC.md).
 
-**Status (2026-10-12): Phase 1, viewer; Phase 2 under way.** It opens a file, draws it, zooms, scrolls and
-plays, and edits and saves WAV in the app (tasks 06a, 07a, 07b). Underneath, the editor's storage is in place (task 03):
-an opened file is streamed into an on-disk store and held as a piece table; and the core has the
-edits and the undo history (task 04: delete, cut, copy, paste, silence, insert silence, crop, and
-the streamed `replace_range` effects will use, with Audition's edit crossfades), not yet wired to
-the app's menus (tasks 05 and 07).
+WavCraft streams opened files into an on-disk 32-bit float block store (`crates/core/src/store.rs`),
+edits via a non-destructive piece table with disk-capped undo/redo (`crates/core/src/doc/`), and
+provides Waveform, Spectral Frequency, Multitrack, Diagnostics, Effects, and Transcript editing
+alongside headless CLI and MCP automation (`wavcraft-automation`).
 
-**Roadmap:** what is built, what remains and each remaining step with its check is in [ROADMAP.md](ROADMAP.md). The older ranked plan to Audition parity, [docs/roadmap-audition-parity.md](docs/roadmap-audition-parity.md), is history; its rows outside v1 are after 1.0.
+**Roadmap:** what is built, what remains and each remaining step with its check is in [ROADMAP.md](ROADMAP.md). The older ranked plan to Audition parity, [docs/roadmap-audition-parity.md](docs/roadmap-audition-parity.md), is kept for reference.
 
 ## Run it
 
 ```sh
 cargo run --release -p wavcraft -- path/to/file.wav
 ```
+
+Headless CLI subcommands and options:
+- `wavcraft [--session-dir DIR] [--reset-preferences] [FILE]`: open the GUI window
+- `wavcraft --version` (`-V`): print version and short git commit
+- `wavcraft convert <in> <out>`: headless format conversion
+- `wavcraft inspect <file>`: print file properties
+- `wavcraft run <script> <file> [-o OUT]`: execute automation script headless
+- `wavcraft mcp [--attach]`: stdio MCP server (standalone headless, or attached to a running window)
 
 Rust 1.95 or later. On Linux the audio output needs the ALSA headers (`libasound2-dev`).
 
@@ -81,7 +87,9 @@ Keys follow Adobe Audition's defaults (`plan/audition-parity.md` in the depot), 
   (`doc::history`), streamed open (`io`), the open file as the app sees it
   (`document`), waveform columns at any zoom, the spectrogram for any time range at screen
   resolution, and the zoom, scroll, selection and time-format arithmetic. Everything here has tests.
-- `apps/wavcraft`: the egui window and the audio output.
+- `apps/wavcraft`: the egui window, audio output, headless CLI (`cli`), and console companion (`wavcraft-console`).
+- `crates/automation` (`wavcraft-automation`): script parser, headless engine, control protocol client, and stdio MCP server.
+- `crates/craft-log` & `crates/craft-stage`: structured self-logging, crash reports, and staged progress tracking.
 - `crates/testkit` (`wavcraft-testkit`): `wavcraft-testkit OUT_DIR [--long] [--huge]` writes the
   synthetic test files (same seed, same bytes; keep them outside the repo), and
   `wavcraft-bench FILE` measures open, memory, peaks, spectrogram and read times, and
@@ -105,9 +113,8 @@ size at 128 kbit/s), and a disk that fills up anyway stops the open with an erro
 partial session. WAV, RF64 and AIFF are
 read by our own chunk reader, converting exactly as `soundcraft-audio-io` does (tests compare every
 sample); everything else is decoded packet by packet with `symphonia`. There is no length limit
-apart from disk space. **For now** the app still reads the whole document back into memory after
-opening (about 1.4 GB per hour of 48 kHz stereo), because its views and player want one buffer per
-channel; task 05 moves them onto the store.
+apart from disk space. Views, meters, and playback read streamed chunks from the on-disk store and
+its bounded block cache without loading full multi-hour files into RAM.
 
 Zoomed in (a pixel column spans one 2048-frame FFT window or less) each spectrogram
 column is one FFT centred on its moment. Zoomed out, a column shows the loudest level in each
@@ -129,7 +136,7 @@ closer than one block per column are analysed from the audio as before, and ther
 screen is short. The overview does not depend on the frequency axis or the picture's size.
 `cargo run --release -p wavcraft-core --example spectrogram_cost` measures all of this.
 
-### Known limits (found in the 2026-10-12 review, not fixed yet)
+### Known limits
 
 - **Dropping a file on the window does nothing under a Wayland session (Linux, e.g. SteamOS Desktop Mode).**
   WavCraft reads dropped files from the windowing layer (winit 0.30, the version egui and eframe
@@ -141,8 +148,6 @@ screen is short. The overview does not depend on the frequency axis or the pictu
   12 ms per channel at any zoom (it was 140 ms per channel zoomed out on three hours before the
   overview), and the old one is stretched into place meanwhile. The file's first picture waits
   for the overview: about 170 ms per channel for three hours, as long as that picture took before.
-- **The app still holds the whole file in memory after opening** (see above; task 05), and needs
-  the file's length in disk space for its session store too.
 - **Edit while playing, and the default output device (f48):** an edit made during playback is
   heard from the next block, the playhead keeping its place in the music (shifted by what was
   removed or inserted before it; a cut point if it was inside a deleted range; a crop keeps the
@@ -155,13 +160,9 @@ screen is short. The overview does not depend on the frequency axis or the pictu
 ### The SoundCraft dependency
 
 `soundcraft-audio-io` is a git dependency pinned to one commit in the root `Cargo.toml`.
-Every `soundcraft-*` crate (audio-io, dsp, video, model, time, mix, playback) names that same
+Every `soundcraft-*` crate (audio-io, dsp, video, model, time, mix, playback, vst3-host) names that same
 commit, so the tree holds one copy of each crate and one audio-io version (the model's
-`Source::format` and our decoder share one `FileFormat`). Today that commit is e3c5c67 (soundcraft main; it was 274f788, the head
-of the fork's `feat/streamed-readahead` branch, until 2026-11-01): upstream plus our merged fixes (long-file handling,
-parallel WAV/AIFF decode, the session model, the disk-backed `SampleSource` trait, the mix engine's
-`ReadAheadSource`). The older tag `wavecraft-pin-2026-10-12` keeps the app's old name on purpose; it
-lives on another repo, so it stays as it is.
+`Source::format` and our decoder share one `FileFormat`). Today that commit is `1435fd28` (`1435fd2874ed7d668cfe0b2f1ef884bce045dd91`, soundcraft main; earlier pins included `e3c5c67` and `274f788` on `feat/streamed-readahead`): upstream plus our merged fixes (long-file handling, parallel WAV/AIFF decode, the session model, the disk-backed `SampleSource` trait, the mix engine's `ReadAheadSource`). The older tag `wavecraft-pin-2026-10-12` keeps the app's old name on purpose; it lives on another repo, so it stays as it is.
 To move the pin: tag the new commit on the fork so it stays fetchable, change every `rev` together,
 run `cargo update -p soundcraft-audio-io`, run the tests. Pin a commit or a tag, never a branch name.
 

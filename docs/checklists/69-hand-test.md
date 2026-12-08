@@ -2,9 +2,9 @@
 
 Run by a person on a real device. Tick each box with what you saw. If a check fails, open a separate bug issue and link it here. No episode names or library paths go in this file.
 
-## Preconditions (checked on origin/main, 8e4a168)
+## Preconditions (checked on origin/main, 8b641a04)
 
-- Met: the viewer fixes from 2026-10-12 are merged (commit 57cd94e, "Viewer fixes from the 2026-10-12 review", is an ancestor of origin/main). The code for each fix is still present in `apps/wavcraft/src/app.rs` and `apps/wavcraft/src/player.rs`:
+- Met: the viewer fixes from 2026-10-12 are merged (commit 57cd94e, "Viewer fixes from the 2026-10-12 review", is an ancestor of origin/main). The core interactions remain wired in `apps/wavcraft/src/app.rs` and `apps/wavcraft/src/player.rs`:
   - drag anchor at press origin (`press_origin` in `app.rs`);
   - Space ignores key repeat (`repeat: false` in the key match);
   - window title sent only on change;
@@ -13,7 +13,7 @@ Run by a person on a real device. Tick each box with what you saw. If a check fa
   - view follows the playhead while playing (`reveal`);
   - one-channel output gets the average of the file's channels (`player.rs`);
   - no output device: Play retries and the status bar says the device stopped (`player.failed()`).
-- Met: the spectrogram far-view and overview changes (commits 5ad987d and bfad432) are on main.
+- Met: the spectrogram far-view and overview changes (commits 5ad987d and bfad432) and streamed store playback are on main.
 - Later changes in the same area: the Space ruling (commits 7feb3c7, 8ba5602, 2a45a6b and later) says Space starts playback and never toggles it. Check item 2 against that ruling.
 - Missing: nothing on the code side. Every item below needs a person on a device. The host cannot open a real episode.
 
@@ -39,9 +39,9 @@ Use a short test file for items 1 to 9, and a 10-minute file for item 9.
    Seen: ______
 9. [ ] Scrolling and zooming the spectrogram on a 10-minute test file. Zoom in and out, and scroll end to end. The display stays smooth, and zoomed-out columns show audio.
    Seen: ______
-10. [ ] Open a real full-length episode on Windows and on the Linux handheld. Scrub without stutter. (This is Phase 1's own "done".) Use an episode you own on that device. Do not copy it into the repo.
+10. [ ] Open a real full-length episode on Windows and on Linux. Scrub without stutter using streamed disk-backed playback. Use an episode you own on that device. Do not copy it into the repo.
     Seen (Windows): ______
-    Seen (handheld): ______
+    Seen (Linux): ______
 
 ## Done when
 

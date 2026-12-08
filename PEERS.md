@@ -12,9 +12,12 @@ upstream: none: our own project, not a copy of another repo
 
 ## Peers
 
-peer: <owner/repo> | <SPDX license, or none> | <one line: what to watch or take there>
+- `BurningTreeC/faderframe` | MIT | Whisper forced-alignment word timing (`crates/faderframe-speech/src/timing.rs`)
+- `itsnotaboutthecell/toaster` | MIT | Energy-valley and zero-crossing transcript cut boundary snapping (`src-tauri/src/managers/splice/boundaries.rs`)
 
 ## Imported code
 
 | Here | From (repo and commit) | License | Credit |
 |---|---|---|---|
+| `crates/core/src/transcript/align.rs` | `BurningTreeC/faderframe` (`a5bb74011509c5d37f36c8aa71707300a82cf306`) | MIT | `Copyright (c) 2026 BurningTreeC and the FaderFrame contributors` (header in file and `THIRD-PARTY-NOTICES.txt`) |
+| `crates/core/src/cut_edges.rs` | `itsnotaboutthecell/toaster` (`5973af681d17e8347b504473153a48d333db01de`) | MIT | `Copyright (c) 2025 CJ Pais` (header in file and `THIRD-PARTY-NOTICES.txt`) |

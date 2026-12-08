@@ -132,21 +132,26 @@ impl Model {
     }
 
     /// Every channel in `mask`: insert (or replace `r`). Only some: overwrite those channels from
-    /// `r.start` for the clip's length, stopping at the end; the length stays the same.
+    /// `r.start` for the clip's full length, extending past EOF and padding untouched channels with silence.
     fn paste(&mut self, r: Range<usize>, clip: &[Vec<f32>], mask: ChannelMask) {
         if clip.is_empty() || clip[0].is_empty() {
             return;
         }
         let n = self.0.len();
         if !mask.covers_all(n) {
-            let len = self.len();
-            let written = clip[0].len().min(len - r.start);
+            let end = r.start + clip[0].len();
+            let old_len = self.len();
+            if end > old_len {
+                for ch in &mut self.0 {
+                    ch.resize(end, 0.0);
+                }
+            }
             for (c, ch) in self.0.iter_mut().enumerate() {
                 if !mask.contains(c) {
                     continue;
                 }
                 let src = if clip.len() == n { &clip[c] } else { &clip[0] };
-                ch[r.start..r.start + written].copy_from_slice(&src[..written]);
+                ch[r.start..end].copy_from_slice(src);
             }
             return;
         }
@@ -480,7 +485,6 @@ fn each_edit_at_every_kind_of_place_matches_the_model() {
         edit::crop(&doc, 5..5, ChannelMask::only(0), NONE).unwrap(),
         edit::crop(&doc, 0..len, ChannelMask::only(1), NONE).unwrap(),
         edit::crop(&doc, 5..50, ChannelMask::NONE, NONE).unwrap(),
-        edit::paste(&doc, PasteAt::Insert(len), &clip_src, ChannelMask::only(0), NONE).unwrap(),
         edit::paste(&doc, PasteAt::Insert(5), &clip_src, ChannelMask::NONE, NONE).unwrap(),
         edit::cut(&doc, 5..5, ChannelMask::ALL, NONE).unwrap().0,
         edit::cut(&doc, len..len, ChannelMask::only(1), NONE).unwrap().0,
@@ -833,11 +837,10 @@ fn one_channel_crop_silences_outside_and_keeps_the_length() {
     assert!(std::sync::Arc::ptr_eq(&ed.state.channels()[1], &doc.channels()[1]));
 }
 
-/// One channel active (the same Result, item 4c): Paste into one channel of a stereo document
-/// overwrites that channel from the cursor (or a selection's start, whatever the selection's
-/// length) for the clip's length, keeps the length, leaves the other channel byte-identical,
-/// and reports the pasted range (what is selected afterwards). Near the end of the file the clip
-/// is cut short (our choice: Audition was only seen mid-file).
+/// One channel active (item 4c / #60): Paste into one channel of a stereo document overwrites
+/// that channel from the cursor (or selection start) for the clip's full length. In bounds, it
+/// keeps the length, leaves the other channel byte-identical (`Arc::ptr_eq`), and reports
+/// `SameLength`. Past EOF, it extends the document and pads the untouched channel with silence.
 #[test]
 fn one_channel_paste_overwrites_and_keeps_the_length() {
     let dir = TempDir::new("paste1");
@@ -850,18 +853,17 @@ fn one_channel_paste_overwrites_and_keeps_the_length() {
     let mono_want = Model(start.clone()).copy(1_000..2_000, ChannelMask::only(1));
     let stereo = edit::copy(&doc, 5_000..6_500, ChannelMask::ALL).unwrap();
     let stereo_want = Model(start.clone()).copy(5_000..6_500, ChannelMask::ALL);
-    let targets =
-        [PasteAt::Insert(0), PasteAt::Insert(9_500), PasteAt::Insert(len - 300), PasteAt::Replace(8_000..8_010), PasteAt::Replace(3_000..12_000)];
+    let in_bounds = [PasteAt::Insert(0), PasteAt::Insert(9_500), PasteAt::Replace(8_000..8_010), PasteAt::Replace(3_000..12_000)];
     for ch in 0..2 {
         let other = 1 - ch;
         let mask = ChannelMask::only(ch);
         for (clip, want) in [(&mono, &mono_want), (&stereo, &stereo_want)] {
-            for at in &targets {
+            for at in &in_bounds {
                 let r = match at {
                     PasteAt::Insert(f) => *f as usize..*f as usize,
                     PasteAt::Replace(r) => r.start as usize..r.end as usize,
                 };
-                let (f, t) = (r.start, (r.start + clip.len_frames() as usize).min(frames));
+                let (f, t) = (r.start, r.start + clip.len_frames() as usize);
                 let what = format!("paste {at:?} channel {ch}, a {}-channel clip", clip.channel_count());
                 let ed = edit::paste(&doc, at.clone(), clip, mask, NONE).unwrap();
                 assert_eq!(ed.label, edit::PASTE_AUDIO);
@@ -870,7 +872,7 @@ fn one_channel_paste_overwrites_and_keeps_the_length() {
                 assert!(std::sync::Arc::ptr_eq(&ed.state.channels()[other], &doc.channels()[other]), "{what}");
                 let got = content(&ed.state);
                 let src = if want.len() == 2 { &want[ch] } else { &want[0] };
-                assert_eq!(bits(&[got[ch][f..t].to_vec()]), bits(&[src[..t - f].to_vec()]), "{what}");
+                assert_eq!(bits(&[got[ch][f..t].to_vec()]), bits(&[src.to_vec()]), "{what}");
                 assert_eq!(
                     bits(&[got[ch][..f].to_vec(), got[ch][t..].to_vec()]),
                     bits(&[start[ch][..f].to_vec(), start[ch][t..].to_vec()]),
@@ -881,8 +883,51 @@ fn one_channel_paste_overwrites_and_keeps_the_length() {
                 check(&ed.state, &m, &what);
             }
         }
-        // At the very end there is nothing to overwrite.
-        assert!(edit::paste(&doc, PasteAt::Insert(len), &mono, mask, NONE).unwrap().is_noop());
+    }
+}
+
+#[test]
+fn one_channel_paste_past_eof_extends_and_pads_other_channels_with_silence() {
+    let dir = TempDir::new("paste1-eof");
+    let s = store(&dir.0.join("s"), 1 << 20);
+    let frames = 20_000usize;
+    let len = frames as u64;
+    let start = data(2, frames, 43);
+    let doc = doc_from(&s, &start, 3_000);
+    let mono = edit::copy(&doc, 1_000..2_000, ChannelMask::only(1)).unwrap();
+    let mono_want = Model(start.clone()).copy(1_000..2_000, ChannelMask::only(1));
+    let stereo = edit::copy(&doc, 5_000..6_500, ChannelMask::ALL).unwrap();
+    let stereo_want = Model(start.clone()).copy(5_000..6_500, ChannelMask::ALL);
+
+    for ch in 0..2 {
+        let other = 1 - ch;
+        let mask = ChannelMask::only(ch);
+        for (clip, want) in [(&mono, &mono_want), (&stereo, &stereo_want)] {
+            for at in [PasteAt::Insert(len - 300), PasteAt::Insert(len)] {
+                let f = match at {
+                    PasteAt::Insert(pos) => pos as usize,
+                    PasteAt::Replace(ref r) => r.start as usize,
+                };
+                let new_len = f as u64 + clip.len_frames();
+                let ed = edit::paste(&doc, at.clone(), clip, mask, NONE).unwrap();
+                assert_eq!(ed.label, edit::PASTE_AUDIO);
+                assert_eq!(ed.change, Change::LengthFrom { frame: f as u64 });
+                assert_eq!(ed.state.len_frames(), new_len);
+                let got = content(&ed.state);
+                assert!(got[other][frames..new_len as usize].iter().all(|x| x.to_bits() == 0));
+
+                let mut m = Model(start.clone());
+                m.paste(f..f, want, mask);
+                check(&ed.state, &m, "one-channel paste past EOF");
+
+                // Undo/redo consistency through History.
+                let mut h = History::new(doc.clone(), 64 << 20);
+                h.push_edit(ed);
+                assert_eq!(h.current().len_frames(), new_len);
+                h.undo().unwrap();
+                assert_eq!(bits(&content(h.current())), bits(&start));
+            }
+        }
     }
 }
 

@@ -399,12 +399,13 @@ pub fn cut(doc: &DocState, range: Range<u64>, channels: ChannelMask, xf: Crossfa
 /// another document's store, which is copied in). A clip at another sample rate is refused.
 ///
 /// With every channel in `channels`, `Insert` puts the clip in and `Replace` puts it in place of
-/// the range. With only some (Audition: "Paste Audio", seen at a cursor mid-file) the length
-/// stays the same: the clip overwrites those channels from the insert frame, or from the start
-/// of a `Replace` range whatever that range's length, for the clip's length, and the other
-/// channels are untouched. Clip frames that would run past the end of the file are dropped (our
-/// choice: Audition was not seen pasting near the end). The overwritten stretch is the edit's
-/// [`Change::SameLength`] range, the one to select afterwards.
+/// the range. With only some (Audition: "Paste Audio"), the clip overwrites those channels from
+/// the insert frame (or from the start of a `Replace` range, whatever that range's length) for the
+/// clip's full length, and the other channels are untouched over `0..len`. When the pasted range
+/// fits inside the file (`range.start + clip_len <= len`), the length stays the same and the edit
+/// reports [`Change::SameLength`]. When it runs past EOF (`range.start + clip_len > len`), the
+/// active channels take the full clip, untouched channels are padded with silence to the new end,
+/// and the edit reports [`Change::LengthFrom`].
 pub fn paste(doc: &DocState, at: PasteAt, clip: &Clip, channels: ChannelMask, xf: Crossfades) -> Result<Edit, EditError> {
     let range = match &at {
         PasteAt::Insert(f) => *f..*f,
@@ -425,19 +426,31 @@ pub fn paste(doc: &DocState, at: PasteAt, clip: &Clip, channels: ChannelMask, xf
     let len = doc.len_frames();
     let edge = Crossfades::frames(xf.edge, doc.sample_rate());
     if !mask.covers_all(n) {
-        // Overwrite in place: `[range.start, range.start + written)` of the active channels.
-        let written = clip_len.min(len - range.start);
-        if written == 0 {
-            return Ok(Edit::noop(doc, PASTE));
-        }
-        let end = range.start + written;
+        let end = range.start + clip_len;
         let mut out: Vec<Arc<Channel>> = doc.channels().to_vec();
+        if end <= len {
+            // Overwrite in place: `[range.start, end)` of the active channels.
+            for (c, src) in paste_sources(store, clip, n, &mask.active(n))? {
+                let Some(ch) = doc.channel(c) else { continue };
+                let segs = [Seg::new(ch, 0, range.start, 0), Seg::new(&src, 0, clip_len, edge), Seg::new(ch, end, len - end, edge)];
+                out[c] = Arc::new(build(store, &segs)?);
+            }
+            return finish(doc, out, PASTE_AUDIO, Change::SameLength { range: range.start..end, channels: mask }, Shift::None);
+        }
+        // Past EOF (#60): write the full clip on active channels and pad untouched channels with silence.
+        let pad = zeros(end - len);
+        for (c, ch_arc) in out.iter_mut().enumerate() {
+            if !mask.contains(c) {
+                let segs = [Seg::new(ch_arc, 0, len, 0), Seg::new(&pad, 0, end - len, 0)];
+                *ch_arc = Arc::new(build(store, &segs)?);
+            }
+        }
         for (c, src) in paste_sources(store, clip, n, &mask.active(n))? {
             let Some(ch) = doc.channel(c) else { continue };
-            let segs = [Seg::new(ch, 0, range.start, 0), Seg::new(&src, 0, written, edge), Seg::new(ch, end, len - end, edge)];
+            let segs = [Seg::new(ch, 0, range.start, 0), Seg::new(&src, 0, clip_len, edge)];
             out[c] = Arc::new(build(store, &segs)?);
         }
-        return finish(doc, out, PASTE_AUDIO, Change::SameLength { range: range.start..end, channels: mask }, Shift::None);
+        return finish(doc, out, PASTE_AUDIO, Change::LengthFrom { frame: range.start }, Shift::None);
     }
     let mut out = Vec::with_capacity(n);
     for (c, src) in paste_sources(store, clip, n, &mask.active(n))? {
