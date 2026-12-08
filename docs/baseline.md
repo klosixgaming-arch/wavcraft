@@ -272,3 +272,19 @@ G35_WAV=<scratch>/kit/long-3h-48k-stereo-16.wav xvfb-run -a -s '-screen 0 1920x1
 ```
 
 The script `tools/alpha/g35.py` checks that MATCH answers `OK` with `changed=1`, that SAVE answers `OK` and the save finishes, that the loudness and true peak are in range, and that the app's log has no `ERROR` line. The run printed `PASS 8/8` and exit 0.
+
+## Issue #1676 (M2.6): 3-hour Episode Map build and rebuild
+
+*Measured 2026-12-08 on Linux (`x86_64`), release build (`lto = "thin"`, `codegen-units = 1`, `split-debuginfo = "packed"`), branch `linux/pr3-ship-perf-edits`.*
+
+Recipe (synthetic 3-hour stereo 48 kHz 16-bit WAV `long-3h-48k-stereo-16.wav`, 518,400,000 frames, generated and cleaned up in a scratch temp folder by `crates/testkit/tests/m2_episode_map_bench.rs`):
+
+```sh
+cargo test -p wavcraft-testkit --release --test m2_episode_map_bench -- --ignored --nocapture
+```
+
+| Measure | Result | Target |
+|---|---|---|
+| Open into store (`Document::open_in`) | 7,661.09 ms | |
+| Full overview + 1,920-column Episode Map build (`Document::from_state` + `episode_map::columns`) | **1,158.56 ms** | < 2,000 ms |
+| Incremental rebuild after 10 s middle delete (`Document::after_step` + `episode_map::columns`, 517,920,000 frames) | **37.69 ms** | < 500 ms |
