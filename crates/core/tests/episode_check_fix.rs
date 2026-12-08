@@ -37,8 +37,7 @@ fn frame(seconds: f64) -> u64 {
 
 fn doc_from(dir: &Path, data: &[Vec<f32>]) -> DocState {
     let s = Store::create_with(dir, StoreOptions { cache_bytes: 64 << 20, ..StoreOptions::default() }).unwrap();
-    let chans =
-        data.iter().map(|c| Channel::from_pieces(c.chunks(BLOCK_FRAMES).map(|b| Piece::whole(s.append(b).unwrap()).unwrap()))).collect();
+    let chans = data.iter().map(|c| Channel::from_pieces(c.chunks(BLOCK_FRAMES).map(|b| Piece::whole(s.append(b).unwrap()).unwrap()))).collect();
     DocState::new(s, chans, RATE, SourceFormat::synthetic(RATE, data.len() as u16)).unwrap()
 }
 
@@ -155,11 +154,7 @@ fn each_fix_is_one_step_and_undo_is_bit_identical() {
 
     // Apply same-length fixes first so DeadAir (Delete) does not shift later finding ranges.
     for kind in [Kind::DcOffset, Kind::Plosive, Kind::LoudnessDrift, Kind::DeadAir] {
-        let f = initial
-            .iter()
-            .find(|x| x.kind == kind)
-            .copied()
-            .unwrap_or_else(|| panic!("expected initial {kind:?}"));
+        let f = initial.iter().find(|x| x.kind == kind).copied().unwrap_or_else(|| panic!("expected initial {kind:?}"));
         apply_one_no_rescan(&mut history, &f, &format!("{kind:?}"));
     }
     let after = scan_doc(history.current());
@@ -176,10 +171,7 @@ fn hum_fix_is_one_step_and_undo_is_bit_identical() {
     let doc = doc_from(&tmp.0, &[ch0, ch1]);
     let mut history = History::new(doc, u64::MAX);
 
-    let hum = scan_doc(history.current())
-        .into_iter()
-        .find(|x| x.kind == Kind::MainsHum)
-        .expect("expected 60 Hz MainsHum");
+    let hum = scan_doc(history.current()).into_iter().find(|x| x.kind == Kind::MainsHum).expect("expected 60 Hz MainsHum");
     assert_eq!(hum.value, 60.0);
 
     let after = apply_one_and_verify_undo(&mut history, &hum, "MainsHum");
@@ -208,10 +200,7 @@ fn clipping_fix_is_one_step_and_undo_is_bit_identical() {
     let doc = doc_from(&tmp.0, &[ch0.clone(), ch1]);
     let mut history = History::new(doc, u64::MAX);
 
-    let clip = scan_doc(history.current())
-        .into_iter()
-        .find(|x| x.kind == Kind::Clipping)
-        .expect("expected Clipping finding");
+    let clip = scan_doc(history.current()).into_iter().find(|x| x.kind == Kind::Clipping).expect("expected Clipping finding");
     let _ = apply_one_and_verify_undo(&mut history, &clip, "Clipping");
 
     // Per declip.rs, DeClipper redraws the clipped flat-top smoothly (it may exceed full scale)
@@ -246,10 +235,7 @@ fn true_peak_fix_keeps_alignment_and_clears_overshoot() {
     let doc = doc_from(&tmp.0, &[ch0, ch1]);
     let mut history = History::new(doc, u64::MAX);
 
-    let tp = scan_doc(history.current())
-        .into_iter()
-        .find(|x| x.kind == Kind::TruePeak && x.channel == Some(1))
-        .expect("expected TruePeak finding");
+    let tp = scan_doc(history.current()).into_iter().find(|x| x.kind == Kind::TruePeak && x.channel == Some(1)).expect("expected TruePeak finding");
     let _ = apply_one_and_verify_undo(&mut history, &tp, "TruePeak");
 
     let fixed = content(history.current());

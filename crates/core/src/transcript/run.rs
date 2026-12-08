@@ -228,11 +228,7 @@ pub fn transcribe(
         }
 
         prev_window_end_16k = window_end_16k;
-        cursor = if overlapped_next && cut_len as u64 > OVERLAP_SAMPLES {
-            window_end_16k - OVERLAP_SAMPLES
-        } else {
-            window_end_16k
-        };
+        cursor = if overlapped_next && cut_len as u64 > OVERLAP_SAMPLES { window_end_16k - OVERLAP_SAMPLES } else { window_end_16k };
         progress((cursor as f64 / out_total as f64).min(1.0));
     }
 

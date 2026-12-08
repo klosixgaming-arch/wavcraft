@@ -178,10 +178,8 @@ fn build_params(effect: &'static dyn Effect, settings: &[(&'static str, f64)]) -
     let descs = effect.parameters();
     let mut params = Params::defaults(effect);
     for &(key, value) in settings {
-        let idx = descs
-            .iter()
-            .position(|p| p.id == key)
-            .ok_or_else(|| EditError::Unsupported(format!("{} has no setting {key:?}", effect.name())))?;
+        let idx =
+            descs.iter().position(|p| p.id == key).ok_or_else(|| EditError::Unsupported(format!("{} has no setting {key:?}", effect.name())))?;
         params[idx] = value;
     }
     effects::validate(effect, &params).map_err(EditError::Unsupported)?;
@@ -200,12 +198,7 @@ fn dynamics_lookahead_frames(effect: &'static dyn Effect, params: &[f64], rate: 
 
 /// Stream `range` (expanded up to `PRINT_FFT` frames if shorter) in bounded chunks to find the
 /// quietest sub-window of ~0.5 s for [`noise::capture`].
-fn find_quietest_window(
-    doc: &DocState,
-    range: &Range<u64>,
-    channels: edit::ChannelMask,
-    cancel: &AtomicBool,
-) -> Result<Range<u64>, EditError> {
+fn find_quietest_window(doc: &DocState, range: &Range<u64>, channels: edit::ChannelMask, cancel: &AtomicBool) -> Result<Range<u64>, EditError> {
     let doc_len = doc.len_frames();
     if range.start >= range.end || range.end > doc_len {
         return Err(EditError::OutOfRange { range: range.clone(), len: doc_len });

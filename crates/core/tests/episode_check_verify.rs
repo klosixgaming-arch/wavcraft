@@ -33,8 +33,7 @@ impl Drop for TempDir {
 
 fn doc_from(dir: &Path, data: &[Vec<f32>]) -> DocState {
     let s = Store::create_with(dir, StoreOptions { cache_bytes: 64 << 20, ..StoreOptions::default() }).unwrap();
-    let chans =
-        data.iter().map(|c| Channel::from_pieces(c.chunks(BLOCK_FRAMES).map(|b| Piece::whole(s.append(b).unwrap()).unwrap()))).collect();
+    let chans = data.iter().map(|c| Channel::from_pieces(c.chunks(BLOCK_FRAMES).map(|b| Piece::whole(s.append(b).unwrap()).unwrap()))).collect();
     DocState::new(s, chans, RATE, SourceFormat::synthetic(RATE, data.len() as u16)).unwrap()
 }
 
@@ -117,11 +116,7 @@ fn verify_export_flags_post_mp3_true_peak_overshoot_and_suggests_headroom() {
     let v = check::verify_export(&mp3).unwrap();
     assert!(!v.peak_ok, "expected overshoot above -0.8 dBTP, got {} dBTP", v.true_peak_dbtp);
     assert!(!v.pass);
-    assert!(
-        v.warning.as_deref().is_some_and(|w| w.contains("-1.5 dBTP")),
-        "expected -1.5 dBTP suggestion, got {:?}",
-        v.warning
-    );
+    assert!(v.warning.as_deref().is_some_and(|w| w.contains("-1.5 dBTP")), "expected -1.5 dBTP suggestion, got {:?}", v.warning);
     let line = v.control_line();
     assert!(line.ends_with("pass=0"), "{line}");
 }

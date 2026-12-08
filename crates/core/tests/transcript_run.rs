@@ -43,9 +43,8 @@ fn silent_doc(dir: &TempDir, secs: u64) -> DocState {
 /// Build a 48 kHz stereo document from a predicate returning sample amplitude at frame `i`.
 fn doc_with(dir: &TempDir, secs: u64, active: impl Fn(u64) -> bool) -> DocState {
     let s = Store::create_with(&dir.0, StoreOptions::default()).unwrap();
-    let one_sec_tone: Vec<f32> = (0..RATE as usize)
-        .map(|i| (0.25 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / f64::from(RATE)).sin()) as f32)
-        .collect();
+    let one_sec_tone: Vec<f32> =
+        (0..RATE as usize).map(|i| (0.25 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / f64::from(RATE)).sin()) as f32).collect();
     let tone_block = s.append(&one_sec_tone).unwrap();
     let mut chans = Vec::with_capacity(2);
     for _ in 0..2 {
@@ -170,14 +169,14 @@ impl SpeechEngine for OverlapEngine {
             // Window 0 covers 0..30 s
             Ok(vec![
                 Word { text: "before".into(), start: 29 * s + 1_600, end: 29 * s + 8_000 }, // 29.1..29.5 s
-                Word { text: "bridge".into(), start: 29 * s + 12_800, end: 30 * s },         // 29.8..30.0 s (clipped)
+                Word { text: "bridge".into(), start: 29 * s + 12_800, end: 30 * s },        // 29.8..30.0 s (clipped)
             ])
         } else {
             // Window 1 covers 29..59 s -> offset by -29 s
             Ok(vec![
-                Word { text: "before".into(), start: 1_600, end: 8_000 },          // duplicate 29.1..29.5 s
-                Word { text: "bridge".into(), start: 12_800, end: s + 4_800 },     // whole 29.8..30.3 s
-                Word { text: "after".into(), start: 2 * s, end: 2 * s + 8_000 },   // 31.0..31.5 s
+                Word { text: "before".into(), start: 1_600, end: 8_000 },        // duplicate 29.1..29.5 s
+                Word { text: "bridge".into(), start: 12_800, end: s + 4_800 },   // whole 29.8..30.3 s
+                Word { text: "after".into(), start: 2 * s, end: 2 * s + 8_000 }, // 31.0..31.5 s
             ])
         }
     }
@@ -230,9 +229,7 @@ fn sixty_second_silent_span_invokes_engine_zero_times() {
     let doc = silent_doc(&dir, 60);
     let calls = AtomicUsize::new(0);
     let mut progress = Vec::new();
-    let t = transcribe(&doc, &mut CountingEngine { calls: &calls }, &AtomicBool::new(false), &mut |p| progress.push(p))
-        .unwrap()
-        .unwrap();
+    let t = transcribe(&doc, &mut CountingEngine { calls: &calls }, &AtomicBool::new(false), &mut |p| progress.push(p)).unwrap().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0, "silent audio should skip engine calls");
     assert!(t.words.is_empty());
     assert_eq!(progress.last().copied(), Some(1.0));

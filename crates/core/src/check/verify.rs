@@ -46,12 +46,7 @@ pub struct ExportVerification {
 impl ExportVerification {
     /// One line formatted for the control channel: `OK lufs=.. peak=.. pass=<0|1>`.
     pub fn control_line(&self) -> String {
-        format!(
-            "OK lufs={} peak={} pass={}",
-            fmt_db(self.integrated_lufs),
-            fmt_db(self.true_peak_dbtp),
-            if self.pass { 1 } else { 0 }
-        )
+        format!("OK lufs={} peak={} pass={}", fmt_db(self.integrated_lufs), fmt_db(self.true_peak_dbtp), if self.pass { 1 } else { 0 })
     }
 }
 
@@ -113,9 +108,8 @@ fn decode_and_measure(file: File, ext: Option<&str>, cancel: &AtomicBool) -> Res
         hint.with_extension(ext.trim_start_matches('.'));
     }
     let fmt_opts = FormatOptions { enable_gapless: true, ..FormatOptions::default() };
-    let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &fmt_opts, &MetadataOptions::default())
-        .map_err(|e| VerifyError::Decode(e.to_string()))?;
+    let probed =
+        symphonia::default::get_probe().format(&hint, mss, &fmt_opts, &MetadataOptions::default()).map_err(|e| VerifyError::Decode(e.to_string()))?;
     let mut reader = probed.format;
     let Some(track) = reader.tracks().iter().find(|t| t.codec_params.codec != sc::CODEC_TYPE_NULL) else {
         return Err(VerifyError::Decode("no decodable audio track in export".to_string()));
@@ -124,9 +118,7 @@ fn decode_and_measure(file: File, ext: Option<&str>, cancel: &AtomicBool) -> Res
     let params = track.codec_params.clone();
     let sample_rate = params.sample_rate.filter(|&r| r > 0).ok_or_else(|| VerifyError::Decode("missing sample rate".to_string()))?;
     let initial_ch = params.channels.map_or(0, |c| c.count());
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&params, &DecoderOptions::default())
-        .map_err(|e| VerifyError::Decode(e.to_string()))?;
+    let mut decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(|e| VerifyError::Decode(e.to_string()))?;
 
     let mut meter: Option<LoudnessMeter> = None;
     let mut measured_channels = initial_ch;
