@@ -486,18 +486,32 @@ fn the_monitor_preference_round_trips_and_defaults_off() {
 }
 
 #[test]
-fn right_click_setting_round_trips_and_defaults_to_extend() {
-    assert!(!Settings::default().right_click_menu);
-    assert!(!Settings::parse("").right_click_menu);
-    let menu = Settings { right_click_menu: true, ..Settings::default() };
-    assert!(menu.to_text().contains("right_click = menu"));
-    assert!(Settings::parse(&menu.to_text()).right_click_menu);
-    // The default is not written, so a file without the key extends.
-    let extend = Settings::default();
-    assert!(!extend.to_text().contains("right_click"));
+fn wheel_zoom_setting_round_trips_and_defaults_to_the_pointer() {
+    assert!(!Settings::default().wheel_zoom_playhead);
+    let at_playhead = Settings { wheel_zoom_playhead: true, ..Settings::default() };
+    assert!(at_playhead.to_text().contains("wheel_zoom = playhead"));
+    assert!(Settings::parse(&at_playhead.to_text()).wheel_zoom_playhead);
+    assert!(!Settings::default().to_text().contains("wheel_zoom"));
+    let mut s = Settings::default();
+    assert!(s.set("wheel_zoom", "playhead").is_ok() && s.wheel_zoom_playhead);
+    assert!(s.set("wheel_zoom", "pointer").is_ok() && !s.wheel_zoom_playhead);
+}
+
+#[test]
+fn right_click_setting_round_trips_and_defaults_to_the_menu() {
+    // As in Audition, a right-click opens the context menu unless the file says `extend`.
+    assert!(Settings::default().right_click_menu);
+    assert!(Settings::parse("").right_click_menu);
+    let extend = Settings { right_click_menu: false, ..Settings::default() };
+    assert!(extend.to_text().contains("right_click = extend"));
     assert!(!Settings::parse(&extend.to_text()).right_click_menu);
-    // Unknown values mean the default.
-    assert!(!Settings::parse("right_click = banana").right_click_menu);
+    // The default is not written, so a file without the key opens the menu.
+    let menu = Settings::default();
+    assert!(!menu.to_text().contains("right_click"));
+    assert!(Settings::parse(&menu.to_text()).right_click_menu);
+    // An older file's `menu` still means the menu, and unknown values mean the default.
+    assert!(Settings::parse("right_click = menu").right_click_menu);
+    assert!(Settings::parse("right_click = banana").right_click_menu);
 }
 
 #[test]
