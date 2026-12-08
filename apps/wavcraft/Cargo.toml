@@ -6,6 +6,15 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+default-run = "wavcraft"
+
+[[bin]]
+name = "wavcraft"
+path = "src/main.rs"
+
+[[bin]]
+name = "wavcraft-console"
+path = "src/bin/wavcraft_console.rs"
 
 [dependencies]
 wavcraft-core.workspace = true

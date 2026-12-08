@@ -71,3 +71,16 @@ jobs:
         with:
           cache-bin: false
       - run: cargo test --workspace
+
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python3 tools/notices.py --check
+      - run: node --test tools/abx/abx.test.js
+      - run: bash tools/checks/1003-panels-doc-lists-tools.sh

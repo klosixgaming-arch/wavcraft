@@ -392,3 +392,83 @@ fn version_prints_version_and_commit_and_creates_no_session() {
     assert!(std::fs::read_dir(&sessions).unwrap().next().is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn console_launcher_forwards_version_inspect_convert_mcp_and_exit_codes() {
+    let dir = scratch("console");
+    let sessions = dir.join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let console = env!("CARGO_BIN_EXE_wavcraft-console");
+
+    // 1. --version
+    let ver = Command::new(console)
+        .arg("--version")
+        .env("WAVCRAFT_SESSION_DIR", &sessions)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("run wavcraft-console --version");
+    assert_eq!(ver.status.code(), Some(0));
+    assert!(ver.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("wavcraft "));
+
+    // 2. inspect & convert
+    let src = dir.join("source.wav");
+    let flac = dir.join("out.flac");
+    write_wav(&src);
+    let insp = Command::new(console)
+        .args(["inspect", src.to_str().unwrap(), "--session-dir", sessions.to_str().unwrap()])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("run wavcraft-console inspect");
+    assert_eq!(insp.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&insp.stdout).contains("Sample rate: 48000 Hz"));
+
+    let conv = Command::new(console)
+        .args(["convert", src.to_str().unwrap(), flac.to_str().unwrap(), "--session-dir", sessions.to_str().unwrap()])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("run wavcraft-console convert");
+    assert_eq!(conv.status.code(), Some(0));
+    assert!(flac.is_file());
+
+    // 3. mcp stdio passthrough
+    let mut child = Command::new(console)
+        .arg("mcp")
+        .env("WAVCRAFT_SESSION_DIR", &sessions)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAVCRAFT_CONTROL_PORT")
+        .env_remove("WAVCRAFT_CONTROL_TOKEN_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wavcraft-console mcp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n")
+        .unwrap();
+    let mcp_out = child.wait_with_output().expect("wait wavcraft-console mcp");
+    assert_eq!(mcp_out.status.code(), Some(0));
+    let reply: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&mcp_out.stdout).trim()).expect("mcp json");
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["result"]["serverInfo"]["name"], "wavcraft");
+
+    // 4. error exit code propagation
+    let bad = Command::new(console)
+        .args(["--nope"])
+        .env("WAVCRAFT_SESSION_DIR", &sessions)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("run wavcraft-console --nope");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--nope"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}

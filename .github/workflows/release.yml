@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: macos-universal
+          - os: windows-latest
+            target: windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libwayland-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+
+      - name: Build release binaries
+        run: cargo build --release -p wavcraft --bins
+
+      - name: Package macOS app bundle
+        if: runner.os == 'macOS'
+        run: bash tools/macos/bundle.sh
+
+      - name: Run headless CLI and MCP smoke checks
+        shell: bash
+        env:
+          WAVCRAFT_NO_AUDIO: "1"
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp target/release/wavcraft-console.exe target/release/wavcraft.com
+            EXE="target/release/wavcraft.com"
+          else
+            EXE="target/release/wavcraft"
+          fi
+          "$EXE" --version
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          python3 - "$TMP_DIR/in.wav" <<'PY'
+          import struct, sys
+          frames = 4800
+          data_len = frames * 2
+          hdr = b"RIFF" + struct.pack("<I", 36 + data_len) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 48000, 96000, 2, 16) + b"data" + struct.pack("<I", data_len)
+          with open(sys.argv[1], "wb") as f:
+              f.write(hdr + b"\x00" * data_len)
+          PY
+          WAVCRAFT_SESSION_DIR="$TMP_DIR/sessions" "$EXE" inspect "$TMP_DIR/in.wav" | grep -q "Sample rate: 48000 Hz"
+          WAVCRAFT_SESSION_DIR="$TMP_DIR/sessions" "$EXE" convert "$TMP_DIR/in.wav" "$TMP_DIR/out.flac"
+          test -s "$TMP_DIR/out.flac"
+          REPLY="$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n' | WAVCRAFT_SESSION_DIR="$TMP_DIR/sessions" "$EXE" mcp)"
+          echo "$REPLY" | python3 -c 'import json, sys; d = json.loads(sys.stdin.read()); assert d["id"] == 1 and d["result"]["serverInfo"]["name"] == "wavcraft"'
+
+      - name: Stage platform archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp target/release/wavcraft stage/wavcraft
+            cp target/release/wavcraft-console stage/wavcraft-console
+            tar -C stage -czf "dist/wavcraft-${{ matrix.target }}.tar.gz" wavcraft wavcraft-console
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            cp -R target/release/WavCraft.app stage/WavCraft.app
+            cp target/release/wavcraft-console stage/wavcraft-console
+            tar -C stage -czf "dist/wavcraft-${{ matrix.target }}.tar.gz" WavCraft.app wavcraft-console
+          else
+            cp target/release/wavcraft.exe stage/wavcraft.exe
+            cp target/release/wavcraft-console.exe stage/wavcraft.com
+            powershell -Command "Compress-Archive -Path stage/* -DestinationPath dist/wavcraft-${{ matrix.target }}.zip"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    name: checksums and release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum wavcraft-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets/*
+
+      - name: Attach assets to GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "$TAG" --generate-notes
+          fi
