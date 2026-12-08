@@ -25,7 +25,6 @@ const ROW_H: f32 = 96.0;
 const MIN_ROW_H: f32 = 64.0;
 const MAX_ROW_H: f32 = 240.0;
 const RULER_H: f32 = 22.0;
-const RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 const PEAK_BINS_PER_SEC: f32 = 250.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -219,10 +218,17 @@ impl Transport {
 /// File › New › Multitrack Session…: the fields being typed.
 pub struct NewDialog {
     name: String,
+    /// Where the session file is made (as Audition does on OK); empty keeps it unsaved.
+    folder: String,
     rate: u32,
     bits: u32,
     five_one: bool,
+    /// The name field takes the keyboard on the dialog's first frame.
+    focus_name: bool,
 }
+
+/// The sample rates the New Multitrack Session dialog lists, as Audition's does.
+const DIALOG_RATES: [u32; 13] = [192_000, 176_400, 96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 22_050, 16_000, 11_025, 8_000, 6_000];
 
 /// The Clip Properties panel's fields while it is open (f119); tempo fields are text so a
 /// half-typed number is not lost, and empty means "not set".
@@ -266,6 +272,9 @@ pub struct MtView {
     px_per_sec: f32,
     import_at: f64,
     sessions_made: u32,
+    /// The New Multitrack Session dialog's last folder and (rate, bits, 5.1), offered next time.
+    last_new_folder: Option<PathBuf>,
+    last_new_format: (u32, u32, bool),
     /// The ruler drag in progress: the time it started at.
     ruler_drag: Option<f64>,
     /// Normalize a mixdown to this peak (menu check box).
@@ -328,6 +337,8 @@ impl Default for MtView {
             px_per_sec: 32.0,
             import_at: 0.0,
             sessions_made: 0,
+            last_new_folder: None,
+            last_new_format: (48_000, 32, false),
             ruler_drag: None,
             mix_normalize: false,
             lanes: HashMap::new(),
@@ -372,9 +383,18 @@ impl MtView {
         Ok((mt.session.clone(), wavcraft_core::mixdown::MixdownOptions { only_clips, normalize_db }))
     }
 
+    /// Open the New Multitrack Session dialog (as Audition's: the name starts empty, OK waits for one,
+    /// and the folder, rate, depth and mix start as last time).
     pub fn open_dialog(&mut self) {
-        self.sessions_made += 1;
-        self.dialog = Some(NewDialog { name: format!("Session {}", self.sessions_made), rate: 48_000, bits: 24, five_one: false });
+        let folder = self
+            .last_new_folder
+            .clone()
+            .or_else(|| dirs::document_dir().map(|d| d.join("WavCraft")))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (rate, bits, five_one) = self.last_new_format;
+        self.dialog = Some(NewDialog { name: String::new(), folder, rate, bits, five_one, focus_name: true });
+        self.message = None;
     }
 
     /// File › Save Session (`as_new` false: to the file it came from, asking only when it has none)
@@ -795,62 +815,132 @@ impl MtView {
         }
     }
 
-    /// The "new session" dialog, when it is up.
+    /// The New Multitrack Session dialog, when it is up: laid out as Audition's (Session Name,
+    /// Folder Location with Browse, Template, Sample Rate, Bit Depth, Mix; OK and Cancel). OK makes the
+    /// session with six tracks, saves it into the folder when one is given, and shows the Multitrack
+    /// Editor; Cancel (or Escape) leaves everything as it was.
     pub fn dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.dialog else { return };
         let (mut create, mut cancel) = (false, false);
+        let field_w = 230.0;
+        let label = |ui: &mut egui::Ui, text: &str| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text));
+        };
         egui::Window::new("New Multitrack Session").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(
             ctx,
             |ui| {
-                egui::Grid::new("new-session").num_columns(2).show(ui, |ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut d.name);
+                egui::Grid::new("new-session").num_columns(3).spacing([8.0, 8.0]).show(ui, |ui| {
+                    label(ui, "Session Name:");
+                    let name = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(field_w));
+                    if d.focus_name {
+                        name.request_focus();
+                        d.focus_name = false;
+                    }
+                    if name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !d.name.trim().is_empty() {
+                        create = true;
+                    }
                     ui.end_row();
-                    ui.label("Sample rate");
-                    egui::ComboBox::from_id_salt("new-rate").selected_text(format!("{} Hz", d.rate)).show_ui(ui, |ui| {
-                        for r in RATES {
-                            ui.selectable_value(&mut d.rate, r, format!("{r} Hz"));
+                    label(ui, "Folder Location:");
+                    ui.add(egui::TextEdit::singleline(&mut d.folder).desired_width(field_w));
+                    if ui.button("Browse...").clicked() {
+                        let mut pick = rfd::FileDialog::new().set_title("Folder Location");
+                        if !d.folder.is_empty() {
+                            pick = pick.set_directory(&d.folder);
                         }
+                        if let Some(dir) = pick.pick_folder() {
+                            d.folder = dir.to_string_lossy().into_owned();
+                        }
+                    }
+                    ui.end_row();
+                    label(ui, "Template:");
+                    egui::ComboBox::from_id_salt("new-template").width(field_w).selected_text("None").show_ui(ui, |ui| {
+                        let _ = ui.selectable_label(true, "None");
                     });
                     ui.end_row();
-                    ui.label("Bit depth");
-                    egui::ComboBox::from_id_salt("new-bits")
-                        .selected_text(if d.bits == 32 { "32-bit float".to_string() } else { format!("{}-bit", d.bits) })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut d.bits, 16, "16-bit");
-                            ui.selectable_value(&mut d.bits, 24, "24-bit");
-                            ui.selectable_value(&mut d.bits, 32, "32-bit float");
+                    label(ui, "Sample Rate:");
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("new-rate").width(field_w * 0.5).selected_text(d.rate.to_string()).show_ui(ui, |ui| {
+                            for r in DIALOG_RATES {
+                                ui.selectable_value(&mut d.rate, r, r.to_string());
+                            }
                         });
-                    ui.end_row();
-                    ui.label("Master");
-                    egui::ComboBox::from_id_salt("new-master").selected_text(if d.five_one { "5.1" } else { "Stereo" }).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut d.five_one, false, "Stereo");
-                        ui.selectable_value(&mut d.five_one, true, "5.1");
+                        ui.label("Hz");
                     });
+                    ui.end_row();
+                    label(ui, "Bit Depth:");
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("new-bits")
+                            .width(field_w * 0.5)
+                            .selected_text(if d.bits == 32 { "32 (float)".to_string() } else { d.bits.to_string() })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut d.bits, 32, "32 (float)");
+                                ui.selectable_value(&mut d.bits, 24, "24");
+                                ui.selectable_value(&mut d.bits, 16, "16");
+                            });
+                        ui.label("bits");
+                    });
+                    ui.end_row();
+                    label(ui, "Mix:");
+                    egui::ComboBox::from_id_salt("new-master").width(field_w * 0.5).selected_text(if d.five_one { "5.1" } else { "Stereo" }).show_ui(
+                        ui,
+                        |ui| {
+                            ui.selectable_value(&mut d.five_one, false, "Stereo");
+                            ui.selectable_value(&mut d.five_one, true, "5.1");
+                        },
+                    );
                     ui.end_row();
                 });
                 if let Some(m) = &self.message {
                     ui.colored_label(theme::pal().alert, m);
                 }
-                ui.horizontal(|ui| {
-                    create = ui.button("Create").clicked();
+                ui.add_space(theme::metrics().space_s);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cancel = ui.button("Cancel").clicked();
+                    let named = !d.name.trim().is_empty();
+                    create |= ui.add_enabled(named, egui::Button::new("OK").min_size(egui::vec2(64.0, 0.0))).clicked();
                 });
             },
         );
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
         if create {
-            let (name, rate, bits) = (d.name.clone(), d.rate, d.bits);
-            let master = if d.five_one { ChannelFormat::Surround51 } else { ChannelFormat::Stereo };
+            let (name, rate, bits, five_one) = (d.name.trim().to_string(), d.rate, d.bits, d.five_one);
+            let folder = PathBuf::from(d.folder.trim());
+            let master = if five_one { ChannelFormat::Surround51 } else { ChannelFormat::Stereo };
             let depth = bit_depth_from_bits(bits).unwrap_or_default();
+            // Audition makes the session file in the folder on OK; one already there is not overwritten.
+            let target = (!folder.as_os_str().is_empty()).then(|| folder.join(format!("{name}.{}", session_file::EXTENSION)));
+            if let Some(t) = target.as_ref().filter(|t| t.exists()) {
+                self.message = Some(format!("{} already exists; choose another name or folder", t.display()));
+                return;
+            }
             self.message = match self.create_with_master(&name, rate, depth, master) {
                 Ok(()) => {
                     self.dialog = None;
-                    None
+                    self.last_new_format = (rate, bits, five_one);
+                    if let Some(mt) = &mut self.mt {
+                        for i in 1..=6 {
+                            let _ = mt.add_track(Some(&format!("Track {i}")), 2);
+                        }
+                        self.selected = mt.track_ids().first().copied();
+                    }
+                    match target {
+                        Some(t) => {
+                            self.last_new_folder = Some(folder.clone());
+                            let saved = std::fs::create_dir_all(&folder)
+                                .map_err(|e| format!("cannot make {}: {e}", folder.display()))
+                                .and_then(|()| self.mt.as_mut().map_or(Ok(()), |mt| mt.save_to(&t).map(|_| ()).map_err(|e| e.0)));
+                            saved.err().map(|e| format!("the session is open but not saved: {e}"))
+                        }
+                        None => None,
+                    }
                 }
                 Err(e) => Some(e.to_string()),
             };
         } else if cancel {
             self.dialog = None;
+            self.message = None;
         }
     }
 

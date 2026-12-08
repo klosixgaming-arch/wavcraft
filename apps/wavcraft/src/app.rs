@@ -4262,7 +4262,7 @@ impl WaveApp {
         if self.show_metadata {
             egui::Panel::right("metadata").default_size(m.metadata_panel_width).show(ui, |ui| self.metadata_panel(ui));
         }
-        self.mtv.dialog_ui(&ctx);
+        self.new_session_dialog(&ctx);
         self.mtv.props_ui(&ctx);
         if let Some((track, i)) = self.mtv.edit_request.take() {
             let r = self.edit_clip_source(track, i, &ctx);
@@ -4380,6 +4380,17 @@ impl WaveApp {
         });
     }
 
+    /// The New Multitrack Session dialog; when it makes a session, the Multitrack Editor comes up.
+    fn new_session_dialog(&mut self, ctx: &egui::Context) {
+        let had = self.mtv.mt.is_some();
+        self.mtv.dialog_ui(ctx);
+        if !had && self.mtv.mt.is_some() {
+            self.mtv.show = true;
+            self.cdv.show = false;
+            self.studio_center_tab = StudioCenterTab::Editor;
+        }
+    }
+
     fn studio_toolbar(&mut self, ui: &mut egui::Ui) {
         let labels = tool_labels(&self.keymap, cfg!(target_os = "macos"));
         let mut chosen_action: Option<ActionId> = None;
@@ -4387,16 +4398,20 @@ impl WaveApp {
         let mut toggle_spectral = false;
         ui.horizontal(|ui| {
             let wave_on = !self.mtv.show && !self.cdv.show;
-            if studio_toggle(ui, wave_on, "Waveform", "Single-file Waveform Editor").clicked() {
+            if view_toggle(ui, wave_on, ViewIcon::Waveform, "Waveform", "Waveform Editor").clicked() {
                 self.mtv.show = false;
                 self.cdv.show = false;
                 self.studio_center_tab = StudioCenterTab::Editor;
             }
-            if v1::offered(Feature::Multitrack) && studio_toggle(ui, self.mtv.show, "Multitrack", "Multitrack Session Editor").clicked() {
-                self.mtv.ensure_session();
-                self.mtv.show = true;
-                self.cdv.show = false;
-                self.studio_center_tab = StudioCenterTab::Editor;
+            if v1::offered(Feature::Multitrack) && view_toggle(ui, self.mtv.show, ViewIcon::Multitrack, "Multitrack", "Multitrack Editor").clicked() {
+                // As in Audition: with no session open, Multitrack asks for a new one first.
+                if self.mtv.mt.is_none() {
+                    self.mtv.open_dialog();
+                } else {
+                    self.mtv.show = true;
+                    self.cdv.show = false;
+                    self.studio_center_tab = StudioCenterTab::Editor;
+                }
             }
             ui.separator();
             for (tool, label) in labels {
@@ -7785,18 +7800,6 @@ impl WaveApp {
                 log::warn!(target: "wavcraft", "{why}");
                 self.error = Some(why.clone());
                 Err(why)
-            }
-        }
-    }
-
-    /// The Generate menu: one entry per generator, each opening its dialog.
-    fn generate_menu(&mut self, ui: &mut egui::Ui) {
-        let enabled = self.editor.is_some() && self.saving.is_none() && self.running.is_none();
-        for (i, g) in wavcraft_core::generate::all().iter().enumerate() {
-            if ui.add_enabled(enabled, egui::Button::new(format!("{}…", g.name().trim_start_matches("Generate ")))).clicked() {
-                self.stop_effect_preview();
-                self.effect_dialog = EffectDialog::new_generator(i as u16, None);
-                ui.close();
             }
         }
     }
@@ -11656,44 +11659,127 @@ impl WaveApp {
         v1::effect_rows_in(release)
     }
 
-    /// The Effects menu: one entry per registered effect, run on the selection (the whole file
-    /// when nothing is selected) and the enabled channels.
+    /// The Effects menu, laid out as Audition's: Show Effects Rack; Invert, Reverse, Silence and the
+    /// Generate submenu; Match Loudness; then one submenu per category (`menus::EFFECT_GROUPS`),
+    /// with the noise prints under Noise Reduction / Restoration and the DeClipper and DeClicker
+    /// under Diagnostics. Effects run on the selection (the whole file with none) and the enabled
+    /// channels; an effect with settings opens its dialog.
     fn effects_menu(&mut self, ui: &mut egui::Ui) {
         let sel = self.selection_range();
-        let mut chosen = None;
-        for a in Self::effects_menu_rows(v1::RELEASE) {
-            let enabled = self.editor.as_ref().is_some_and(|e| e.enabled(a.id, &sel)) && self.saving.is_none() && self.running.is_none();
-            // An effect with settings opens its dialog (a "…" entry); one without runs at once.
-            let has_dialog =
-                matches!(a.id, ActionId::Effect(i) if wavcraft_core::effects::all().get(usize::from(i)).is_some_and(|e| !e.parameters().is_empty()));
-            let text = if has_dialog { format!("{}…", a.menu) } else { a.menu.to_string() };
-            if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
-                chosen = Some((a.id, has_dialog));
+        let mut chosen: Option<(ActionId, bool)> = None;
+        let mut rack_shown = self.panels.is_shown("rack");
+        if ui.checkbox(&mut rack_shown, menus::bar::EFFECTS_RACK.label()).clicked() {
+            self.set_panel("rack", rack_shown);
+            if rack_shown {
+                self.layout.activate("rack");
             }
-        }
-        ui.separator();
-        if ui.button(menus::bar::EFFECTS_RACK.label()).clicked() {
-            self.set_panel("rack", true);
-            self.layout.activate("rack");
             self.layout_dirty = true;
             ui.close();
         }
         ui.separator();
-        if ui.add_enabled(wavcraft_core::noise::current().is_some(), egui::Button::new(menus::bar::SAVE_NOISE_PRINT.label())).clicked() {
-            ui.close();
-            if let Some(path) = rfd::FileDialog::new().add_filter("Noise print", &["wcnp"]).set_file_name("noise.wcnp").save_file()
-                && let Err(e) = self.save_noise_print(&path)
-            {
-                self.error = Some(e);
+        let idle = self.saving.is_none() && self.running.is_none();
+        let editor = self.editor.as_ref();
+        let can = |id: ActionId| idle && editor.is_some_and(|e| e.enabled(id, &sel));
+        let rows = Self::effects_menu_rows(v1::RELEASE);
+        let row = |ui: &mut egui::Ui, a: &actions::Action, chosen: &mut Option<(ActionId, bool)>| {
+            // An effect with settings opens its dialog (a "…" entry); one without runs at once.
+            let has_dialog =
+                matches!(a.id, ActionId::Effect(i) if wavcraft_core::effects::all().get(usize::from(i)).is_some_and(|e| !e.parameters().is_empty()));
+            let text = if has_dialog { format!("{}…", a.menu) } else { a.menu.to_string() };
+            if ui.add_enabled(can(a.id), egui::Button::new(text)).clicked() {
+                *chosen = Some((a.id, has_dialog));
+            }
+        };
+        for name in menus::EFFECTS_TOP {
+            if let Some(a) = rows.iter().find(|a| a.name == *name) {
+                row(ui, a, &mut chosen);
             }
         }
-        if ui.button(menus::bar::LOAD_NOISE_PRINT.label()).clicked() {
-            ui.close();
-            if let Some(path) = rfd::FileDialog::new().add_filter("Noise print", &["wcnp"]).pick_file()
-                && let Err(e) = self.load_noise_print(&path)
-            {
-                self.error = Some(e);
+        if ui.add_enabled(can(ActionId::Silence), egui::Button::new("Silence")).clicked() {
+            chosen = Some((ActionId::Silence, false));
+        }
+        let mut generator = None;
+        ui.menu_button(menus::bar::GENERATE.label(), |ui| {
+            for (i, g) in wavcraft_core::generate::all().iter().enumerate() {
+                if ui.add_enabled(idle && editor.is_some(), egui::Button::new(format!("{}…", g.name().trim_start_matches("Generate ")))).clicked() {
+                    generator = Some(i as u16);
+                    ui.close();
+                }
             }
+        });
+        ui.separator();
+        if ui.button("Match Loudness").clicked() {
+            chosen = Some((ActionId::ToggleMatchPanel, false));
+        }
+        ui.separator();
+        let diagnostics = menus::bar::DIAGNOSTICS.offered_in(v1::RELEASE);
+        let mut diag_panel = false;
+        let mut noise_print: Option<bool> = None; // Some(true): save, Some(false): load
+        for (group, _) in menus::EFFECT_GROUPS {
+            let members: Vec<&&actions::Action> = rows.iter().filter(|a| menus::effect_group(a.name) == Some(*group)).collect();
+            let extra = matches!(*group, "Diagnostics" | "Noise Reduction / Restoration");
+            if members.is_empty() && !extra {
+                continue;
+            }
+            ui.menu_button(*group, |ui| match *group {
+                "Noise Reduction / Restoration" => {
+                    if ui.add_enabled(can(ActionId::CaptureNoisePrint), egui::Button::new("Capture Noise Print")).clicked() {
+                        chosen = Some((ActionId::CaptureNoisePrint, false));
+                    }
+                    for a in members.iter().filter(|a| a.name == "effect.noise_reduction") {
+                        row(ui, a, &mut chosen);
+                    }
+                    if ui.add_enabled(wavcraft_core::noise::current().is_some(), egui::Button::new(menus::bar::SAVE_NOISE_PRINT.label())).clicked() {
+                        noise_print = Some(true);
+                    }
+                    if ui.button(menus::bar::LOAD_NOISE_PRINT.label()).clicked() {
+                        noise_print = Some(false);
+                    }
+                    ui.separator();
+                    if diagnostics && ui.add_enabled(can(ActionId::AutoClick), egui::Button::new(menus::bar::CLICK_REMOVER.label())).clicked() {
+                        chosen = Some((ActionId::AutoClick, false));
+                    }
+                    for a in members.iter().filter(|a| a.name != "effect.noise_reduction") {
+                        row(ui, a, &mut chosen);
+                    }
+                }
+                "Diagnostics" => {
+                    if diagnostics {
+                        for (id, text) in [(ActionId::DeClick, menus::bar::DECLICKER.label()), (ActionId::DeClip, menus::bar::DECLIPPER.label())] {
+                            if ui.add_enabled(can(id), egui::Button::new(text)).clicked() {
+                                chosen = Some((id, false));
+                            }
+                        }
+                    }
+                    if ui.add_enabled(can(ActionId::DeleteSilence), egui::Button::new("Delete Silence")).clicked() {
+                        chosen = Some((ActionId::DeleteSilence, false));
+                    }
+                    for a in &members {
+                        row(ui, a, &mut chosen);
+                    }
+                    if diagnostics {
+                        ui.separator();
+                        if ui.button(menus::bar::DIAGNOSTICS.label()).clicked() {
+                            diag_panel = true;
+                        }
+                    }
+                }
+                _ => {
+                    for a in &members {
+                        row(ui, a, &mut chosen);
+                    }
+                }
+            });
+        }
+        // Anything not yet given a category (a newly registered effect) still has a home.
+        let others: Vec<&&actions::Action> =
+            rows.iter().filter(|a| !menus::EFFECTS_TOP.contains(&a.name) && menus::effect_group(a.name).is_none()).collect();
+        if !others.is_empty() {
+            ui.menu_button("Other", |ui| {
+                for a in &others {
+                    row(ui, a, &mut chosen);
+                }
+            });
         }
         ui.separator();
         for e in menus::effects_extra() {
@@ -11710,23 +11796,32 @@ impl WaveApp {
                 }
             }
         }
-        if menus::bar::DIAGNOSTICS.offered_in(v1::RELEASE) && ui.button(menus::bar::DIAGNOSTICS.label()).clicked() {
+        if let Some(i) = generator {
+            self.stop_effect_preview();
+            self.effect_dialog = EffectDialog::new_generator(i, None);
+        }
+        if diag_panel {
             self.diag.open = true;
             ui.close();
         }
-        // Diagnostics: DeClipper runs at once with its defaults (no dialog yet).
-        if menus::bar::DIAGNOSTICS.offered_in(v1::RELEASE) {
-            ui.separator();
-            let enabled = self.editor.as_ref().is_some_and(|e| e.enabled(ActionId::DeClip, &sel)) && self.saving.is_none() && self.running.is_none();
-            if ui.add_enabled(enabled, egui::Button::new(menus::bar::DECLIPPER.label())).clicked() {
-                chosen = Some((ActionId::DeClip, false));
-            }
-            for (id, text) in [(ActionId::DeClick, menus::bar::DECLICKER.label()), (ActionId::AutoClick, menus::bar::CLICK_REMOVER.label())] {
-                let enabled = self.editor.as_ref().is_some_and(|e| e.enabled(id, &sel)) && self.saving.is_none() && self.running.is_none();
-                if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
-                    chosen = Some((id, false));
+        match noise_print {
+            Some(true) => {
+                ui.close();
+                if let Some(path) = rfd::FileDialog::new().add_filter("Noise print", &["wcnp"]).set_file_name("noise.wcnp").save_file()
+                    && let Err(e) = self.save_noise_print(&path)
+                {
+                    self.error = Some(e);
                 }
             }
+            Some(false) => {
+                ui.close();
+                if let Some(path) = rfd::FileDialog::new().add_filter("Noise print", &["wcnp"]).pick_file()
+                    && let Err(e) = self.load_noise_print(&path)
+                {
+                    self.error = Some(e);
+                }
+            }
+            None => {}
         }
         match chosen {
             Some((ActionId::Effect(i), true)) => {
@@ -12039,52 +12134,9 @@ impl WaveApp {
                     }
                 });
             }
-            ui.menu_button(menus::bar::WINDOW.label(), |ui| {
-                let offered: Vec<&panels::PanelInfo> = panels::REGISTRY.iter().filter(|p| self.panels.offers(p.id)).collect();
-                for p in offered {
-                    let mut shown = self.panels.is_shown(p.id);
-                    // The Editor is always shown (A029): its entry is a fixed tick, and below it maximises.
-                    if ui.add_enabled(panels::is_closable(p.id), egui::Checkbox::new(&mut shown, p.title)).changed() {
-                        self.set_panel(p.id, shown);
-                    }
-                }
-                let editor_max = self.layout.maximized(&self.panels) == Some(panels::EDITOR);
-                if ui.button(if editor_max { menus::bar::RESTORE_EDITOR.label() } else { menus::bar::MAXIMIZE_EDITOR.label() }).clicked() {
-                    self.layout.toggle_maximize(panels::EDITOR);
-                    ui.close();
-                }
-                if menus::bar::MIXER_PANEL.offered_in(v1::RELEASE) {
-                    ui.checkbox(&mut self.show_mixer, menus::bar::MIXER_PANEL.label());
-                }
-                let mut levels = self.meters.show_levels;
-                if ui.checkbox(&mut levels, menus::bar::LEVELS.label()).changed() {
-                    self.set_show_levels(levels);
-                }
-                let mut on = self.meter_input;
-                if ui
-                    .checkbox(&mut on, menus::bar::METER_INPUT.label())
-                    .on_hover_text("Show the input device's level in the Levels panel while nothing plays. Nothing is recorded.")
-                    .changed()
-                {
-                    self.set_meter_input(on);
-                }
-                if ui.button(menus::bar::MIC_CHECK.label()).clicked() {
-                    self.mic_dialog.get_or_insert(MicDialog { secs: 5.0, result: None });
-                    ui.close();
-                }
-                ui.checkbox(&mut self.meters.show_stats, menus::bar::AMPLITUDE_STATS.label());
-                ui.add_enabled_ui(self.editor.is_some(), |ui| ui.checkbox(&mut self.stats.show, menus::bar::SAMPLE_STATS.label()));
-                ui.separator();
-                ui.menu_button(menus::bar::WORKSPACE.label(), |ui| self.workspace_menu(ui));
-                if ui.button(menus::bar::RESET_PANELS.label()).clicked() {
-                    self.layout = Layout::default();
-                    self.save_panels();
-                    ui.close();
-                }
-            });
+            // Audition's order: File, Edit, Multitrack, Effects, Favorites, View, Window, Help.
             ui.menu_button(menus::bar::EFFECTS.label(), |ui| self.effects_menu(ui));
             ui.menu_button(menus::bar::FAVORITES.label(), |ui| self.favorites_menu(ui));
-            ui.menu_button(menus::bar::GENERATE.label(), |ui| self.generate_menu(ui));
             ui.menu_button(menus::bar::VIEW.label(), |ui| {
                 let mut switched = ui.radio_value(&mut self.mtv.show, false, menus::bar::WAVEFORM_EDITOR.label()).clicked();
                 if menus::bar::MULTITRACK_EDITOR.offered_in(v1::RELEASE) {
@@ -12212,6 +12264,49 @@ impl WaveApp {
                 });
                 if let Some(code) = chosen_language {
                     self.set_language(code);
+                }
+            });
+            ui.menu_button(menus::bar::WINDOW.label(), |ui| {
+                let offered: Vec<&panels::PanelInfo> = panels::REGISTRY.iter().filter(|p| self.panels.offers(p.id)).collect();
+                for p in offered {
+                    let mut shown = self.panels.is_shown(p.id);
+                    // The Editor is always shown (A029): its entry is a fixed tick, and below it maximises.
+                    if ui.add_enabled(panels::is_closable(p.id), egui::Checkbox::new(&mut shown, p.title)).changed() {
+                        self.set_panel(p.id, shown);
+                    }
+                }
+                let editor_max = self.layout.maximized(&self.panels) == Some(panels::EDITOR);
+                if ui.button(if editor_max { menus::bar::RESTORE_EDITOR.label() } else { menus::bar::MAXIMIZE_EDITOR.label() }).clicked() {
+                    self.layout.toggle_maximize(panels::EDITOR);
+                    ui.close();
+                }
+                if menus::bar::MIXER_PANEL.offered_in(v1::RELEASE) {
+                    ui.checkbox(&mut self.show_mixer, menus::bar::MIXER_PANEL.label());
+                }
+                let mut levels = self.meters.show_levels;
+                if ui.checkbox(&mut levels, menus::bar::LEVELS.label()).changed() {
+                    self.set_show_levels(levels);
+                }
+                let mut on = self.meter_input;
+                if ui
+                    .checkbox(&mut on, menus::bar::METER_INPUT.label())
+                    .on_hover_text("Show the input device's level in the Levels panel while nothing plays. Nothing is recorded.")
+                    .changed()
+                {
+                    self.set_meter_input(on);
+                }
+                if ui.button(menus::bar::MIC_CHECK.label()).clicked() {
+                    self.mic_dialog.get_or_insert(MicDialog { secs: 5.0, result: None });
+                    ui.close();
+                }
+                ui.checkbox(&mut self.meters.show_stats, menus::bar::AMPLITUDE_STATS.label());
+                ui.add_enabled_ui(self.editor.is_some(), |ui| ui.checkbox(&mut self.stats.show, menus::bar::SAMPLE_STATS.label()));
+                ui.separator();
+                ui.menu_button(menus::bar::WORKSPACE.label(), |ui| self.workspace_menu(ui));
+                if ui.button(menus::bar::RESET_PANELS.label()).clicked() {
+                    self.layout = Layout::default();
+                    self.save_panels();
+                    ui.close();
                 }
             });
             if menus::bar::VIDEO.offered_in(v1::RELEASE) {
@@ -12928,10 +13023,13 @@ impl WaveApp {
             } else if new_clicked {
                 self.new_audio = Some(NewAudio::default());
             } else if mt_clicked {
-                self.mtv.ensure_session();
-                self.mtv.show = true;
-                self.cdv.show = false;
-                self.studio_center_tab = StudioCenterTab::Editor;
+                if self.mtv.mt.is_none() {
+                    self.mtv.open_dialog();
+                } else {
+                    self.mtv.show = true;
+                    self.cdv.show = false;
+                    self.studio_center_tab = StudioCenterTab::Editor;
+                }
             }
             return;
         };
@@ -14156,7 +14254,7 @@ impl eframe::App for WaveApp {
                     .default_size(theme::metrics().mixer_panel_height)
                     .show(ui, |ui| self.mixer.show(ui, self.mtv.mt.as_mut().map(|m| &mut m.session)));
             }
-            self.mtv.dialog_ui(&ctx);
+            self.new_session_dialog(&ctx);
             self.mtv.props_ui(&ctx);
             if let Some((track, i)) = self.mtv.edit_request.take() {
                 let r = self.edit_clip_source(track, i, &ctx);
@@ -14428,6 +14526,55 @@ fn studio_toggle(ui: &mut egui::Ui, active: bool, label: &str, hover: &str) -> e
     let fill = if active { theme::pal().well } else { ui.visuals().panel_fill };
     let stroke = if active { Stroke::new(m.line_width, theme::pal().divider) } else { Stroke::NONE };
     ui.add(egui::Button::new(egui::RichText::new(label).color(fg)).fill(fill).stroke(stroke)).on_hover_text(hover)
+}
+
+/// The icon on a Waveform / Multitrack view button.
+#[derive(Clone, Copy)]
+enum ViewIcon {
+    Waveform,
+    Multitrack,
+}
+
+/// The Waveform / Multitrack view buttons, drawn as Audition's: an icon and a label, the chosen view
+/// in the accent colour on a dark well, the other dimmed.
+fn view_toggle(ui: &mut egui::Ui, active: bool, icon: ViewIcon, label: &str, hover: &str) -> egui::Response {
+    let m = theme::metrics();
+    let fg = if active { theme::pal().accent } else { theme::pal().text_dim };
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    // The icon is sized from the control height, so it scales with the UI.
+    let (icon_w, icon_h) = (m.control_height * 0.8, m.control_height * 0.5);
+    let pad = m.space_s;
+    let size = vec2(pad + icon_w + m.space_xs + galley.size().x + pad, m.control_height.max(galley.size().y + m.space_s));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    if active {
+        p.rect_filled(rect, m.space_xs, theme::pal().well);
+        p.rect_stroke(rect, m.space_xs, Stroke::new(m.line_width, theme::pal().divider), egui::StrokeKind::Inside);
+    } else if resp.hovered() {
+        p.rect_filled(rect, m.space_xs, theme::pal().button_off);
+    }
+    let ic = Rect::from_center_size(pos2(rect.left() + pad + icon_w * 0.5, rect.center().y), vec2(icon_w, icon_h));
+    let stroke = Stroke::new(1.2, fg);
+    p.rect_stroke(ic, 1.5, stroke, egui::StrokeKind::Inside);
+    match icon {
+        ViewIcon::Waveform => {
+            let pts: Vec<Pos2> = [0.0, 0.18, 0.3, 0.42, 0.55, 0.68, 0.8, 1.0]
+                .iter()
+                .zip([0.0f32, -0.25, 0.3, -0.38, 0.38, -0.2, 0.15, 0.0])
+                .map(|(t, a)| pos2(ic.left() + 2.0 + t * (ic.width() - 4.0), ic.center().y + a * ic.height()))
+                .collect();
+            p.add(egui::Shape::line(pts, stroke));
+        }
+        ViewIcon::Multitrack => {
+            for (row, len) in [(0.3, 0.75), (0.5, 0.5), (0.7, 0.9)] {
+                let y = ic.top() + row * ic.height();
+                p.line_segment([pos2(ic.left() + 2.0, y), pos2(ic.left() + 2.0 + len * (ic.width() - 4.0), y)], stroke);
+            }
+        }
+    }
+    p.galley(pos2(ic.right() + m.space_xs, rect.center().y - galley.size().y * 0.5), galley, fg);
+    resp.on_hover_text(hover)
 }
 
 /// Solid circular red record button painted directly so it never falls back to a missing glyph.
