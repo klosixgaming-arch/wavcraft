@@ -51,6 +51,7 @@ mod theme;
 mod transcript_run;
 mod v1;
 mod video;
+mod wheel;
 #[cfg(windows)]
 mod win_acl;
 

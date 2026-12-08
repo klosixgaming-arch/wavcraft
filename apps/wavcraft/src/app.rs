@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
 
+use crate::wheel;
 use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, pos2, vec2};
 use wavcraft_core::actions::{self, ActionId, Editor, Kind, Repeat, RepeatDialog, TABLE};
 use wavcraft_core::appearance;
@@ -4322,20 +4323,31 @@ impl WaveApp {
                     .fill(ui.visuals().panel_fill)
                     .stroke(Stroke::new(m.line_width, theme::pal().well))
                     .inner_margin(egui::Margin::symmetric(8, 4));
-                egui::Panel::bottom("studio-bottom").frame(outer_bottom).exact_size(m.studio_bottom_height).show(ui, |ui| {
-                    egui::Panel::right("studio-selview").frame(pane_frame).exact_size(m.studio_selection_width).show(ui, |ui| {
-                        self.studio_selection_view(ui);
-                    });
-                    egui::CentralPanel::default().frame(pane_frame).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Levels").strong().color(theme::pal().text));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                self.input_strip(ui);
+                // Every frame resizes by dragging its edge, as in Audition.
+                egui::Panel::bottom("studio-bottom")
+                    .frame(outer_bottom)
+                    .resizable(true)
+                    .default_size(m.studio_bottom_height)
+                    .size_range(m.studio_bottom_height * 0.5..=m.studio_bottom_height * 4.0)
+                    .show(ui, |ui| {
+                        egui::Panel::right("studio-selview")
+                            .frame(pane_frame)
+                            .resizable(true)
+                            .default_size(m.studio_selection_width)
+                            .size_range(m.studio_selection_width * 0.6..=m.studio_selection_width * 3.0)
+                            .show(ui, |ui| {
+                                self.studio_selection_view(ui);
                             });
+                        egui::CentralPanel::default().frame(pane_frame).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Levels").strong().color(theme::pal().text));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    self.input_strip(ui);
+                                });
+                            });
+                            self.meters.panel(ui);
                         });
-                        self.meters.panel(ui);
                     });
-                });
             }
 
             let transport_frame = egui::Frame::NONE
@@ -4479,28 +4491,40 @@ impl WaveApp {
     fn studio_left_panel(&mut self, ui: &mut egui::Ui) {
         let total_h = ui.available_height();
         let top_h = (total_h * 0.42).max(theme::metrics().float_min_height);
-        // Top-left pane: Files | History | Favorites
-        ui.allocate_ui(vec2(ui.available_width(), top_h), |ui| {
-            ui.horizontal(|ui| {
-                if studio_tab(ui, self.studio_left_top == StudioLeftTop::Files, "Files").clicked() {
-                    self.studio_left_top = StudioLeftTop::Files;
-                }
-                if studio_tab(ui, self.studio_left_top == StudioLeftTop::History, "History").clicked() {
-                    self.studio_left_top = StudioLeftTop::History;
-                }
-                if studio_tab(ui, self.studio_left_top == StudioLeftTop::Favorites, "Favorites").clicked() {
-                    self.studio_left_top = StudioLeftTop::Favorites;
-                }
+        // Top-left pane: Files | History | Favorites. Its bottom edge drags to share the column with
+        // the pane below, as every frame in Audition resizes.
+        let min_h = theme::metrics().float_min_height;
+        egui::Panel::top("studio-left-top")
+            .frame(egui::Frame::NONE)
+            .resizable(true)
+            .default_size(top_h)
+            .size_range(min_h..=(total_h - min_h).max(min_h))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if studio_tab(ui, self.studio_left_top == StudioLeftTop::Files, "Files").clicked() {
+                        self.studio_left_top = StudioLeftTop::Files;
+                    }
+                    if studio_tab(ui, self.studio_left_top == StudioLeftTop::History, "History").clicked() {
+                        self.studio_left_top = StudioLeftTop::History;
+                    }
+                    if studio_tab(ui, self.studio_left_top == StudioLeftTop::Favorites, "Favorites").clicked() {
+                        self.studio_left_top = StudioLeftTop::Favorites;
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("studio-left-top-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    match self.studio_left_top {
+                        StudioLeftTop::Files => self.files_panel(ui),
+                        StudioLeftTop::History => self.history_panel(ui),
+                        StudioLeftTop::Favorites => self.studio_favorites_panel(ui),
+                    }
+                });
             });
-            ui.separator();
-            egui::ScrollArea::vertical().id_salt("studio-left-top-scroll").auto_shrink([false, false]).show(ui, |ui| match self.studio_left_top {
-                StudioLeftTop::Files => self.files_panel(ui),
-                StudioLeftTop::History => self.history_panel(ui),
-                StudioLeftTop::Favorites => self.studio_favorites_panel(ui),
-            });
-        });
-        ui.separator();
-        // Bottom-left pane: Effects Rack (first/default) | Markers | Properties | Match | Check
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.studio_left_bottom_pane(ui));
+    }
+
+    /// The bottom-left pane of the Studio layout: Effects Rack (first/default) | Markers | Properties | Match | Check.
+    fn studio_left_bottom_pane(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
                 (StudioLeftBottom::Rack, "Effects Rack"),
@@ -12771,6 +12795,18 @@ impl WaveApp {
         }
         self.map_classes = classes;
 
+        // The wheel over the zoom navigator zooms time around the middle of the view (Shift: scrolls), as in Audition.
+        if ui.rect_contains_pointer(rect) {
+            let input = wheel_input(ui);
+            if !input.is_empty() {
+                match wheel::action(wheel::WheelZone::Navigator, input.mods, input.notches, input.sideways, self.settings.zoom_factor) {
+                    wheel::WheelAction::ZoomTime(f) => self.view.zoom_at(f, view_px * 0.5, view_px, frames),
+                    wheel::WheelAction::ScrollTime(share) => self.view.scroll_by(share * view_px, view_px, frames),
+                    _ => {}
+                }
+            }
+        }
+
         // Presses and drags.
         let frame_at = |x: f32| f64::from((x / nav_px).clamp(0.0, 1.0)) * frames as f64;
         let handle = self.view.nav_handle(view_px, nav_px, frames);
@@ -12899,10 +12935,10 @@ impl WaveApp {
             }
             return;
         };
-        // The amplitude ruler takes a column on the left; the time axis starts right of it.
-        let amp_col = Rect::from_min_max(full.min, pos2(full.left() + theme::metrics().amp_ruler_width, full.bottom()));
-        let rect = Rect::from_min_max(pos2(amp_col.right(), full.top()), full.max);
-        let ruler_resp = ui.interact(amp_col, ui.id().with("amp-ruler"), Sense::click());
+        // The vertical rulers take a column on the right, as in Audition: the amplitude ruler beside
+        // the waveform and the frequency ruler beside the spectral display. Time runs left of it.
+        let amp_col = Rect::from_min_max(pos2(full.right() - theme::metrics().amp_ruler_width, full.top()), full.max);
+        let rect = Rect::from_min_max(full.min, pos2(amp_col.left(), full.bottom()));
         let mut chosen_scale = None;
         let mut toggled = None;
         let chnames: Vec<String> = self.editor.as_ref().map(|e| e.history.current().source().meta.chnames.clone()).unwrap_or_default();
@@ -12922,10 +12958,11 @@ impl WaveApp {
                 _ => None,
             }
         };
-        let freq_ruler = spectrum_zone
-            .filter(|a| a.width() > 3.0 * theme::metrics().freq_ruler_width)
-            .map(|a| Rect::from_min_size(a.min, vec2(theme::metrics().freq_ruler_width, a.height())));
+        let freq_ruler = spectrum_zone.map(|a| Rect::from_x_y_ranges(amp_col.x_range(), a.y_range()));
         let over_freq_ruler = |pos: Pos2| freq_ruler.is_some_and(|r| r.contains(pos));
+        // The amplitude ruler is the part of the column beside the waveform (its context menu picks the units).
+        let amp_ruler = spectrum_zone.map_or(amp_col, |a| Rect::from_min_max(amp_col.min, pos2(amp_col.right(), a.top().max(amp_col.top()))));
+        let ruler_resp = ui.interact(amp_ruler, ui.id().with("amp-ruler"), Sense::click());
         // Where in the lane under `y` (0 bottom, 1 top) and how tall that lane is.
         let lane_at = |y: f32| {
             spectrum_zone.map_or((0.5, 1.0), |a| {
@@ -12935,48 +12972,68 @@ impl WaveApp {
             })
         };
 
-        // Alt+wheel zooms the waveform vertically.
-        let alt = ui.input(|i| i.modifiers.alt);
-        if alt && (response.hovered() || ruler_resp.hovered()) {
-            let scroll = ui.input(|i| i.smooth_scroll_delta());
-            self.amp_zoom.by(((scroll.y + scroll.x) * 0.01).exp());
-        }
-        // Wheel zooms around the pointer; Shift+wheel and sideways scrolling move through time.
-        if let Some(pointer) = response.hover_pos().filter(|_| !alt) {
-            let (scroll, pinch, shift) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta(), i.modifiers.shift));
+        // The wheel, after Audition (core `wheel` has the table): over the waveform, the spectral
+        // display, the time ruler it zooms time around the pointer, Shift+wheel scrolls time, Alt+wheel
+        // zooms that display vertically; over the amplitude ruler it zooms amplitude, over the
+        // frequency ruler frequency (Shift: more logarithmic or linear). A trackpad pinch zooms time
+        // (frequency over its ruler).
+        if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()).filter(|p| full.contains(*p) && ui.rect_contains_pointer(full)) {
+            let input = wheel_input(ui);
+            let pinch: f32 = ui.input(|i| i.events.iter().map(|e| if let egui::Event::Zoom(f) = e { *f } else { 1.0 }).product());
             let x = pointer.x - rect.left();
-            // Over the frequency ruler the wheel scrolls the band and Ctrl+wheel (or a pinch) zooms it.
-            let on_freq = over_freq_ruler(pointer);
-            if on_freq {
-                let (t, lane_height) = lane_at(pointer.y);
-                let mut axis = self.freq_axis();
-                if pinch != 1.0 {
-                    axis = axis.zoom_at(1.0 / pinch, t, rate);
-                }
-                if scroll.y != 0.0 {
-                    axis = axis.pan_by(scroll.y / lane_height, rate);
-                }
-                spectral::set_axis(&mut self.params, &mut self.spectrum, axis, rate);
-            }
-            if !on_freq && pinch != 1.0 {
-                self.view.zoom_at(f64::from(pinch), x, width, frames);
-            }
-            if !on_freq && (shift || scroll.x != 0.0) && self.transport.mode != Mode::Stopped && (scroll.x != 0.0 || scroll.y != 0.0) {
-                // Moving the view by hand during playback turns auto-scroll off for this play.
-                self.transport.auto_scroll = false;
-            }
-            if on_freq {
-                // The wheel moved the band above, not the view.
-            } else if shift {
-                self.view.scroll_by(-(scroll.x + scroll.y), width, frames);
+            let ruler_band = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + theme::metrics().ruler_height));
+            let zone = if over_freq_ruler(pointer) {
+                wheel::WheelZone::FreqRuler
+            } else if amp_col.contains(pointer) {
+                wheel::WheelZone::AmpRuler
+            } else if ruler_band.contains(pointer) {
+                wheel::WheelZone::TimeRuler
+            } else if spectrum_zone.is_some_and(|a| a.contains(pointer)) {
+                wheel::WheelZone::Spectral
             } else {
-                if scroll.y != 0.0 {
-                    // A wheel notch moves by the zoom factor preference (2 is the base rate).
-                    let rate = f64::from(self.settings.zoom_factor).ln() / std::f64::consts::LN_2;
-                    self.view.zoom_at((f64::from(scroll.y) * 0.01 * rate).exp(), x, width, frames);
+                wheel::WheelZone::Waveform
+            };
+            let freq_zoom = |app: &mut WaveApp, factor: f32| {
+                let (t, _) = lane_at(pointer.y);
+                let axis = app.freq_axis().zoom_at(1.0 / factor, t, rate);
+                spectral::set_axis(&mut app.params, &mut app.spectrum, axis, rate);
+            };
+            if pinch.is_finite() && pinch > 0.0 && pinch != 1.0 {
+                if zone == wheel::WheelZone::FreqRuler {
+                    freq_zoom(self, pinch);
+                } else {
+                    self.view.zoom_at(f64::from(pinch), x, width, frames);
                 }
-                if scroll.x != 0.0 {
-                    self.view.scroll_by(-scroll.x, width, frames);
+            }
+            if !input.is_empty() {
+                match wheel::action(zone, input.mods, input.notches, input.sideways, self.settings.zoom_factor) {
+                    wheel::WheelAction::ZoomTime(f) => {
+                        let at = if zone == wheel::WheelZone::Navigator { width * 0.5 } else { x.clamp(0.0, width) };
+                        self.view.zoom_at(f, at, width, frames);
+                    }
+                    wheel::WheelAction::ScrollTime(share) => {
+                        if self.transport.mode != Mode::Stopped {
+                            // Moving the view by hand during playback turns auto-scroll off for this play.
+                            self.transport.auto_scroll = false;
+                        }
+                        self.view.scroll_by(share * width, width, frames);
+                    }
+                    wheel::WheelAction::ZoomAmplitude(f) => self.amp_zoom.by(f),
+                    wheel::WheelAction::ZoomFrequency(f) => freq_zoom(self, f),
+                    wheel::WheelAction::FreqScale(n) => {
+                        let mut axis = self.freq_axis();
+                        // Linear, then log above the knee (partial), then fully log; Shift+wheel steps along it.
+                        let step = |a: &mut FreqAxis, up: bool| match (a.log, a.partial, up) {
+                            (false, _, true) => (a.log, a.partial) = (true, true),
+                            (true, true, true) => a.partial = false,
+                            (true, false, false) => a.partial = true,
+                            (true, true, false) => (a.log, a.partial) = (false, false),
+                            _ => {}
+                        };
+                        step(&mut axis, n > 0.0);
+                        spectral::set_axis(&mut self.params, &mut self.spectrum, axis, rate);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -13388,12 +13445,24 @@ impl WaveApp {
             let lanes = if layered { 1 } else { channels };
             let mask = self.editor.as_ref().and_then(|e| e.history.current().source().channel_mask);
             let fallback = wavcraft_core::channels::labels(mask, channels);
+            // A selection is drawn as in Audition: a light ground with the waveform dark on it, so the
+            // audio stays readable (a custom selection colour keeps the tinted overlay instead).
+            let sel_x = (!self.selection.is_empty() && self.settings.colors.selection.is_none())
+                .then(|| (rect.left() + self.view.x_of(self.selection.start() as f64), rect.left() + self.view.x_of(self.selection.end() as f64)));
+            let sel_ground = theme::selection_ground(self.dark);
             for lane_index in 0..lanes {
                 let lane = lane(area, lane_index, lanes);
                 let mid = lane.center().y;
+                let (first, last) = if layered { (0, channels) } else { (lane_index, lane_index + 1) };
+                let lane_sel = sel_x.filter(|_| (first..last).any(|ch| editing.contains(ch)));
+                if let Some((a, b)) = lane_sel {
+                    let (x0, x1) = (a.max(lane.left()), b.min(lane.right()));
+                    if x1 > x0 {
+                        painter.rect_filled(Rect::from_min_max(pos2(x0, lane.top()), pos2(x1, lane.bottom())), 0.0, sel_ground);
+                    }
+                }
                 painter.line_segment([pos2(lane.left(), mid), pos2(lane.right(), mid)], Stroke::new(hair, theme::pal().hairline));
                 let half = lane.height() * 0.5 - 2.0;
-                let (first, last) = if layered { (0, channels) } else { (lane_index, lane_index + 1) };
                 let mut chip_to_paint = None;
                 if !layered {
                     let name = chnames.get(lane_index).filter(|n| !n.is_empty());
@@ -13448,10 +13517,13 @@ impl WaveApp {
                         (true, false) => theme::rgb(br, bg, bb),
                         (false, _) => theme::rgba(br, bg, bb, 70),
                     };
+                    // On the selection's light ground the waveform is drawn dark.
+                    let on_ground = if lit { theme::rgb(br / 4 + 8, bg / 4 + 8, bb / 4 + 8) } else { theme::rgba(br / 4, bg / 4, bb / 4, 110) };
                     for (i, (lo, hi)) in doc.waveform_columns(ch, start, end, cols).into_iter().enumerate() {
                         let x = display::column_x(lane.left(), i, ppp);
                         let (top, bottom) = (mid - (hi * zoom).clamp(-1.0, 1.0) * half, mid - (lo * zoom).clamp(-1.0, 1.0) * half);
-                        painter.line_segment([pos2(x, top.min(bottom - hair)), pos2(x, bottom)], Stroke::new(hair, wave_color));
+                        let colour = if lane_sel.is_some_and(|(a, b)| x >= a && x <= b) { on_ground } else { wave_color };
+                        painter.line_segment([pos2(x, top.min(bottom - hair)), pos2(x, bottom)], Stroke::new(hair, colour));
                     }
                 }
                 if let Some((chip, lit, label)) = chip_to_paint {
@@ -13555,8 +13627,7 @@ impl WaveApp {
                     }
                 }
             }
-            if Some(area).is_some_and(|a| a.width() > 3.0 * theme::metrics().freq_ruler_width) {
-                let strip = Rect::from_min_size(area.min, vec2(theme::metrics().freq_ruler_width, area.height()));
+            if let Some(strip) = freq_ruler {
                 let axis = self.freq_axis();
                 for ch in 0..channels {
                     let lane = lane(strip, ch, channels).shrink2(vec2(0.0, theme::metrics().line_width));
@@ -13589,14 +13660,18 @@ impl WaveApp {
             let (x0, x1) = (a.max(rect.left()), b.min(rect.right()));
             // A disabled channel takes no part in the selection (A132): fill only the enabled lanes.
             let enabled = self.editor.as_ref().map_or(wavcraft_core::ChannelMask::ALL, |e| e.channels.within(channels));
-            let areas: Vec<Rect> = [wave_area, spectrum_area].into_iter().flatten().collect();
-            if areas.is_empty() {
+            // With the default colours the waveform lanes drew their own light selection ground above;
+            // the spectral display gets a soft light veil so its colours still read through.
+            let audition_look = self.settings.colors.selection.is_none();
+            let veil = if audition_look { theme::selection_veil() } else { selection_colour };
+            if wave_area.is_none() && spectrum_area.is_none() {
                 painter.rect_filled(Rect::from_min_max(pos2(x0, body.top()), pos2(x1, body.bottom())), 0.0, selection_colour);
             }
+            let areas: Vec<Rect> = [wave_area.filter(|_| !audition_look), spectrum_area].into_iter().flatten().collect();
             for area in areas {
                 for ch in (0..channels).filter(|&c| enabled.contains(c)) {
                     let l = lane(area, ch, channels);
-                    painter.rect_filled(Rect::from_min_max(pos2(x0, l.top()), pos2(x1, l.bottom())), 0.0, selection_colour);
+                    painter.rect_filled(Rect::from_min_max(pos2(x0, l.top()), pos2(x1, l.bottom())), 0.0, veil);
                 }
             }
         }
@@ -14030,7 +14105,7 @@ impl eframe::App for WaveApp {
             egui::Panel::top("tools").show(ui, |ui| self.tools_bar(ui));
             egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
             if self.meters.show_levels {
-                egui::Panel::bottom("levels").show(ui, |ui| {
+                egui::Panel::bottom("levels").resizable(true).show(ui, |ui| {
                     self.input_strip(ui);
                     self.meters.panel(ui);
                 });
@@ -14303,6 +14378,29 @@ fn history_arrow_target(cursor: usize, len: usize, down: bool) -> Option<usize> 
 /// The file to open from the files dropped on the window this frame: the first with a path. The
 /// path is empty or missing where the platform hands over no file (a browser, some Wayland
 /// compositors, #66); then nothing is opened.
+/// This frame's wheel turns, read from the raw events rather than egui's smoothed deltas: each notch
+/// is one whole step (as in Audition) and Ctrl reaches the mapping instead of becoming egui's
+/// zoom gesture. Line deltas count one notch each; point deltas (trackpads, smooth wheels) count
+/// egui's line height as a notch.
+pub(crate) fn wheel_input(ui: &egui::Ui) -> wheel::WheelInput {
+    let line = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
+    ui.input(|i| {
+        let mut w = wheel::WheelInput::default();
+        for e in &i.events {
+            if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
+                let per_notch = match unit {
+                    egui::MouseWheelUnit::Line => 1.0,
+                    egui::MouseWheelUnit::Point => 1.0 / line,
+                    egui::MouseWheelUnit::Page => 3.0,
+                };
+                let mods = wheel::WheelMods { shift: modifiers.shift, ctrl: modifiers.command, alt: modifiers.alt };
+                w.add(delta.x * per_notch, delta.y * per_notch, mods);
+            }
+        }
+        w
+    })
+}
+
 fn dropped_path(files: &[Arc<dyn egui::DroppedFile + Send + Sync>]) -> Option<PathBuf> {
     files.iter().map(|f| f.path()).find(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf)
 }
@@ -14587,7 +14685,8 @@ fn draw_amp_ruler(painter: &egui::Painter, lane: Rect, scale: AmpScale, zoom: Am
                 continue;
             }
             let y = mid - sign * offset;
-            painter.line_segment([pos2(lane.right() - 5.0, y), pos2(lane.right(), y)], Stroke::new(1.0, ink));
+            // The column is right of the waveform (as in Audition), so the ticks face left.
+            painter.line_segment([pos2(lane.left(), y), pos2(lane.left() + 5.0, y)], Stroke::new(1.0, ink));
             let anchor = if y - lane.top() < 6.0 {
                 egui::Align2::RIGHT_TOP
             } else if lane.bottom() - y < 6.0 {
@@ -14595,10 +14694,10 @@ fn draw_amp_ruler(painter: &egui::Painter, lane: Rect, scale: AmpScale, zoom: Am
             } else {
                 egui::Align2::RIGHT_CENTER
             };
-            painter.text(pos2(lane.right() - 7.0, y), anchor, scale.label(sign * tick.amp), font.clone(), ink);
+            painter.text(pos2(lane.right() - 3.0, y), anchor, scale.label(sign * tick.amp), font.clone(), ink);
         }
     }
-    painter.line_segment([pos2(lane.right() - 0.5, lane.top()), pos2(lane.right() - 0.5, lane.bottom())], Stroke::new(1.0, theme::pal().hairline));
+    painter.line_segment([pos2(lane.left() + 0.5, lane.top()), pos2(lane.left() + 0.5, lane.bottom())], Stroke::new(1.0, theme::pal().hairline));
 }
 
 /// Tick marks and times along the top, at a round step that leaves room for the labels.

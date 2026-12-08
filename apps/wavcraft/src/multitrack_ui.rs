@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::wheel;
 use egui::{Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use soundcraft_playback::Player as DevicePlayer;
 use wavcraft_core::Document;
@@ -298,6 +299,13 @@ pub struct MtView {
     header_tab: HeaderTab,
     /// Per-track custom heights in points (resized by dragging the bottom edge of a track header).
     track_heights: HashMap<TrackId, f32>,
+    /// Vertical scroll offset of the track list (pixels): the wheel scrolls it, as in Audition.
+    scroll_y: f32,
+    /// Last frame's time ruler and overview navigator rects, for the wheel zones.
+    last_ruler_rect: Option<Rect>,
+    last_nav_rect: Option<Rect>,
+    /// A time selection being dragged in a track lane: the time it started at.
+    lane_drag: Option<f64>,
 }
 
 impl Default for MtView {
@@ -336,6 +344,10 @@ impl Default for MtView {
             drop_hover_pos: None,
             header_tab: HeaderTab::Fx,
             track_heights: HashMap::new(),
+            scroll_y: 0.0,
+            last_ruler_rect: None,
+            last_nav_rect: None,
+            lane_drag: None,
         }
     }
 }
@@ -676,6 +688,59 @@ impl MtView {
         }
     }
 
+    /// One frame's wheel over the Multitrack Editor, by zone (core `wheel`): the zones are the
+    /// rects drawn on the last frame.
+    fn handle_wheel(&mut self, ui: &egui::Ui) {
+        let input = crate::app::wheel_input(ui);
+        let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) else { return };
+        if input.is_empty() || !ui.rect_contains_pointer(ui.max_rect()) {
+            return;
+        }
+        let row = self.last_rows.iter().find(|(_, row, _)| row.contains(pointer)).copied();
+        let zone = if self.last_nav_rect.is_some_and(|r| r.contains(pointer)) {
+            wheel::WheelZone::Navigator
+        } else if self.last_ruler_rect.is_some_and(|r| r.contains(pointer)) {
+            wheel::WheelZone::TimeRuler
+        } else if let Some((_, _, lane)) = row {
+            if lane.contains(pointer) { wheel::WheelZone::TrackLanes } else { wheel::WheelZone::TrackHeaders }
+        } else if self.last_canvas_rect.is_some_and(|r| r.contains(pointer)) {
+            wheel::WheelZone::TrackLanes
+        } else {
+            return;
+        };
+        let zoom_factor = 2.0; // the Waveform editor's default Zoom In / Out factor: 4/3 a notch
+        match wheel::action(zone, input.mods, input.notches, input.sideways, zoom_factor) {
+            wheel::WheelAction::ZoomTime(f) => {
+                let old = self.px_per_sec.max(1.0);
+                let new = (old * f as f32).clamp(4.0, 600.0);
+                // Keep the time under the pointer (the navigator: the middle of the view) where it is.
+                let time0_x = self.last_ruler_rect.map_or(pointer.x, |r| r.left() + HEADER_W);
+                let anchor_x = if zone == wheel::WheelZone::Navigator { time0_x + self.last_lane_width * 0.5 } else { pointer.x };
+                let t = (anchor_x - time0_x) / old;
+                let unscrolled = time0_x + self.scroll_x;
+                self.px_per_sec = new;
+                self.scroll_x = (unscrolled + t * new - anchor_x).max(0.0);
+            }
+            wheel::WheelAction::ScrollTime(share) => {
+                self.scroll_x = (self.scroll_x + share * self.last_lane_width.max(1.0)).max(0.0);
+            }
+            wheel::WheelAction::ScrollTracks(px) => self.scroll_y = (self.scroll_y + px).max(0.0),
+            wheel::WheelAction::AllTrackHeights(px) => {
+                for id in self.mt.as_ref().map(Multitrack::track_ids).unwrap_or_default() {
+                    let h = self.track_heights.get(&id).copied().unwrap_or(ROW_H);
+                    self.track_heights.insert(id, (h + px).clamp(MIN_ROW_H, MAX_ROW_H));
+                }
+            }
+            wheel::WheelAction::TrackHeight(px) => {
+                if let Some((id, _, _)) = row {
+                    let h = self.track_heights.get(&id).copied().unwrap_or(ROW_H);
+                    self.track_heights.insert(id, (h + px).clamp(MIN_ROW_H, MAX_ROW_H));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Full-width overview navigator bar above the Multitrack timeline: draws colored clip mini-bars
     /// for every track, the current visible viewport box, and the playhead; click or drag to pan.
     fn draw_navigator(&mut self, ui: &mut egui::Ui, total_secs: f64) {
@@ -683,6 +748,7 @@ impl MtView {
         let nav_h = theme::metrics().studio_mt_nav_height;
         let avail_w = ui.available_width().max(60.0);
         let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, nav_h), Sense::click_and_drag());
+        self.last_nav_rect = Some(rect);
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, theme::pal().black);
         let total = total_secs.max(1.0);
@@ -823,6 +889,10 @@ impl MtView {
 
         let total_secs = self.mt.as_ref().map_or(60.0, |mt| (mt.end_seconds() + 30.0).max(120.0));
         self.draw_navigator(ui, total_secs);
+        // The wheel, after Audition (core `wheel` has the table): over the tracks it scrolls the track
+        // list, Shift+wheel scrolls time, Ctrl+wheel zooms time (over a header: that track's height),
+        // Alt+wheel sets every track's height; over the ruler or the navigator it zooms time.
+        self.handle_wheel(ui);
 
         let Some(mt) = &mut self.mt else { return };
         let mut failure: Option<String> = None;
@@ -970,12 +1040,6 @@ impl MtView {
         ui.separator();
         let avail_lane_w = (ui.available_width() - HEADER_W).max(200.0);
         self.last_lane_width = avail_lane_w;
-        // Ctrl+Wheel over the multitrack area zooms time smoothly.
-        let zoom_delta = ui.input(|i| if i.modifiers.ctrl { i.smooth_scroll_delta.y } else { 0.0 });
-        if zoom_delta != 0.0 && ui.rect_contains_pointer(ui.max_rect()) {
-            let factor = if zoom_delta > 0.0 { 1.15 } else { 1.0 / 1.15 };
-            self.px_per_sec = (self.px_per_sec * factor).clamp(4.0, 600.0);
-        }
 
         let mut ids = mt.track_ids();
         ids.extend(mt.bus_track_ids());
@@ -992,10 +1056,17 @@ impl MtView {
         self.last_rows.clear();
         self.last_canvas_rect = Some(ui.available_rect_before_wrap());
         let drop_hover = self.drop_hover_pos;
-        let scroll_out = egui::ScrollArea::both().auto_shrink([false, false]).horizontal_scroll_offset(self.scroll_x).show(ui, |ui| {
+        // The wheel is handled above (Audition's zones), so the area takes only its scroll bars.
+        let area = egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .horizontal_scroll_offset(self.scroll_x)
+            .vertical_scroll_offset(self.scroll_y)
+            .scroll_source(egui::scroll_area::ScrollSource { mouse_wheel: false, ..Default::default() });
+        let scroll_out = area.show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
             // The time ruler, offset by the header column.
             let (rr, ruler_resp) = ui.allocate_exact_size(vec2(HEADER_W + width, RULER_H), Sense::click_and_drag());
+            self.last_ruler_rect = Some(rr);
             let painter = ui.painter_at(rr);
             painter.rect_filled(rr, 0.0, theme::pal().ruler);
             painter.line_segment([pos2(rr.left(), rr.bottom()), pos2(rr.right(), rr.bottom())], Stroke::new(1.0, theme::pal().divider));
@@ -1328,27 +1399,40 @@ impl MtView {
                 }
 
                 // Timeline lane: subtle gridlines, selection tint, dark-tinted clips with waveforms, and playhead.
-                let lane_resp = ui.interact(lane, ui.id().with(("lane", id.0)), Sense::click());
-                if lane_resp.clicked() {
+                // As with Audition's Time Selection tool: a click puts the playhead there, a drag across the
+                // lane (or a clip's body) selects that time; clips move by their title bar.
+                let lane_resp = ui.interact(lane, ui.id().with(("lane", id.0)), Sense::click_and_drag());
+                let sec_at = |x: f32, pps: f32| (f64::from(x - lane.left()) / f64::from(pps.max(1.0))).max(0.0);
+                if lane_resp.clicked()
+                    && let Some(pp) = lane_resp.interact_pointer_pos()
+                {
+                    let sec = sec_at(pp.x, self.px_per_sec);
                     self.selected = Some(id);
-                    self.sel_clip = lane_resp.interact_pointer_pos().and_then(|pp| {
-                        let sec = f64::from(pp.x - lane.left()) / f64::from(self.px_per_sec);
-                        mt.visible_clip_at(id, sec).map(|c| (id, c))
-                    });
+                    self.sel_clip = mt.visible_clip_at(id, sec).map(|c| (id, c));
+                    let _ = (mt.set_playhead(sec), mt.set_selection(sec, sec));
+                }
+                if lane_resp.drag_started()
+                    && let Some(origin) = ui.input(|i| i.pointer.press_origin()).or_else(|| lane_resp.interact_pointer_pos())
+                {
+                    self.selected = Some(id);
+                    self.lane_drag = Some(sec_at(origin.x, self.px_per_sec));
+                }
+                if lane_resp.dragged()
+                    && let (Some(a), Some(pp)) = (self.lane_drag, lane_resp.interact_pointer_pos())
+                {
+                    let b = sec_at(pp.x, self.px_per_sec);
+                    let _ = (mt.set_selection(a, b), mt.set_playhead(a.min(b)));
+                }
+                if lane_resp.drag_stopped() {
+                    self.lane_drag = None;
                 }
                 let rate = f64::from(mt.rate().max(1));
                 let p = ui.painter_at(lane);
                 for &tx in &tick_xs {
                     p.line_segment([pos2(tx, lane.top()), pos2(tx, lane.bottom())], Stroke::new(1.0, theme::pal().hairline));
                 }
-                if let Some((a, b)) = mt.selection_seconds() {
-                    let sr = Rect::from_min_max(
-                        pos2(lane.left() + a as f32 * self.px_per_sec, lane.top()),
-                        pos2(lane.left() + b as f32 * self.px_per_sec, lane.bottom()),
-                    );
-                    p.rect_filled(sr, 0.0, theme::pal().range_fill);
-                }
-                for (ci, c) in clips.iter().enumerate().filter(|(_, c)| mt.clip_visible(c.id)) {
+                let shown: Vec<bool> = clips.iter().map(|c| mt.clip_visible(c.id)).collect();
+                for (ci, c) in clips.iter().enumerate().filter(|(ci, _)| shown.get(*ci).copied().unwrap_or(false)) {
                     let x0 = lane.left() + (c.start as f64 / rate) as f32 * self.px_per_sec;
                     let w = ((c.length as f64 / rate) as f32 * self.px_per_sec).max(4.0);
                     let cr = Rect::from_min_size(pos2(x0, lane.top() + 1.0), vec2(w, row_h - 2.0));
@@ -1491,12 +1575,24 @@ impl MtView {
                             self.clip_trim = None;
                         }
                     }
-                    let cresp = ui
-                        .interact(cr, ui.id().with(("clip", id.0, c.id.0)), Sense::click_and_drag())
-                        .on_hover_text(format!("{} (drag to move, drag edges to trim, double-click for Waveform)", c.name));
+                    // As in Audition: the title bar moves the clip and the body selects time (the lane takes
+                    // that drag); the trim handles keep the outer few pixels of each edge.
+                    let inner = if !c.time_locked && cr.width() > 18.0 { cr.shrink2(vec2(edge_w, 0.0)) } else { cr };
+                    let title_move = Rect::from_min_max(pos2(inner.left(), title_bar.top()), pos2(inner.right(), title_bar.bottom()));
+                    let title_resp = ui.interact(title_move, ui.id().with(("clip", id.0, c.id.0)), Sense::click_and_drag()).on_hover_text(format!(
+                        "{} (drag the title bar to move, drag the body to select time, drag edges to trim, double-click for Waveform)",
+                        c.name
+                    ));
+                    let body_area = Rect::from_min_max(pos2(inner.left(), title_bar.bottom()), pos2(inner.right(), cr.bottom()));
+                    let body_resp = ui.interact(body_area, ui.id().with(("clip-body", id.0, c.id.0)), Sense::click());
+                    let cresp = title_resp.union(body_resp);
                     if cresp.clicked() {
                         self.selected = Some(id);
                         self.sel_clip = Some((id, c.id));
+                        if let Some(pp) = cresp.interact_pointer_pos() {
+                            let sec = sec_at(pp.x, self.px_per_sec);
+                            let _ = (mt.set_playhead(sec), mt.set_selection(sec, sec));
+                        }
                         let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
                         match self.sel_clips.iter().position(|x| *x == c.id) {
                             Some(pos) if add => {
@@ -1574,6 +1670,15 @@ impl MtView {
                         }
                     });
                 }
+                // The time selection: a light veil over the lane and its clips, as in Audition.
+                if let Some((a, b)) = mt.selection_seconds() {
+                    let sr = Rect::from_min_max(
+                        pos2(lane.left() + a as f32 * self.px_per_sec, lane.top()),
+                        pos2(lane.left() + b as f32 * self.px_per_sec, lane.bottom()),
+                    );
+                    p.rect_filled(sr, 0.0, theme::selection_veil());
+                    p.rect_stroke(sr, 0.0, Stroke::new(1.0, theme::selection_edge()), StrokeKind::Inside);
+                }
                 // Playhead vertical red line across every track lane.
                 p.line_segment([pos2(ph_x, lane.top()), pos2(ph_x, lane.bottom())], Stroke::new(1.5, theme::pal().alert));
                 // Live drag-and-drop highlight on the hovered track lane and drop time cursor.
@@ -1641,6 +1746,7 @@ impl MtView {
             }
         });
         self.scroll_x = scroll_out.state.offset.x;
+        self.scroll_y = scroll_out.state.offset.y;
         if let Some((tid, cid, new_start)) = move_clip_to
             && let Some(tr) = mt.session.track_mut(tid)
         {

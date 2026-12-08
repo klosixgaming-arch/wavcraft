@@ -655,7 +655,7 @@ impl Default for Settings {
             session_folder: None,
             recordings_folder: None,
             language: None,
-            right_click_menu: false,
+            right_click_menu: true,
             hidden_panels: Vec::new(),
             dither: false,
             dither_type: DitherType::Triangular,
@@ -1075,7 +1075,8 @@ impl Settings {
             }
             KEY_TRUE_PEAK => self.true_peak_ceiling_dbtp = parse_range(key, value, MIN_TRUE_PEAK_DBTP, MAX_TRUE_PEAK_DBTP, "dBTP")?,
             KEY_ZOOM_FACTOR => self.zoom_factor = parse_range(key, value, MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR, "times")?,
-            KEY_RIGHT_CLICK => self.right_click_menu = value.eq_ignore_ascii_case("menu"),
+            // `extend` keeps the old right-click (the nearest selection edge moves to the click); anything else is the menu.
+            KEY_RIGHT_CLICK => self.right_click_menu = !value.eq_ignore_ascii_case("extend"),
             KEY_EXTEND_SELECTION => self.extend_selection = choose(key, value, ExtendSelection::from_name, ExtendSelection::NAMES)?,
             KEY_CONTEXT_CHANNELS => self.context_channel_editing = parse_bool(key, value)?,
             KEY_LARGE_CONTROLS => self.large_controls = parse_bool(key, value)?,
@@ -1221,9 +1222,9 @@ impl Settings {
             out.push_str("# spectral_view: the spectral display's lowest and highest Hz, and lin, log_partial or log.\n");
             out.push_str(&format!("{KEY_SPECTRAL_VIEW} = {} {} {}\n", v.min_hz, v.max_hz, v.scale().word()));
         }
-        if self.right_click_menu {
-            out.push_str("# right_click: `menu` opens a context menu on right-click; left out (the default), a right-click moves the nearest selection edge to the click.\n");
-            out.push_str(&format!("{KEY_RIGHT_CLICK} = menu\n"));
+        if !self.right_click_menu {
+            out.push_str("# right_click: `extend` moves the nearest selection edge to a right-click; left out (the default), a right-click opens the context menu, as in Audition.\n");
+            out.push_str(&format!("{KEY_RIGHT_CLICK} = extend\n"));
         }
         if !self.hidden_panels.is_empty() {
             out.push_str("# hidden_panels: ids of panels hidden in the Window menu, comma separated (empty: all shown).\n");
