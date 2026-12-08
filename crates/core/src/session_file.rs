@@ -19,9 +19,9 @@
 use std::path::{Path, PathBuf};
 
 use soundcraft_audio_io::{BitDepth, EncodeOptions};
-use soundcraft_model::{Session, SourceId};
+use soundcraft_model::{ChannelFormat, Session, SourceId};
 
-use crate::multitrack::{MtError, Multitrack, read_audio_file};
+use crate::multitrack::{MtError, Multitrack, fit_channels, read_audio_file};
 use crate::save::write_file_atomic;
 
 /// WavCraft's session file extension (not shared with any other program's).
@@ -171,9 +171,20 @@ impl Multitrack {
         for src in &mut session.sources {
             let real = resolve_path(&dir, &src.path);
             src.path = real.to_string_lossy().into_owned();
+            // The clip went on at the session's rate and with its track's channels (a mono file on a
+            // stereo track is held as two channels), so the file is read back the same way before it is
+            // compared with what was saved.
+            let want = match src.channels {
+                1 => Some(ChannelFormat::Mono),
+                2 => Some(ChannelFormat::Stereo),
+                _ => None,
+            };
             let problem = match read_audio_file(&real)
                 .and_then(|a| if a.sample_rate != rate { crate::multitrack::resample_model_buffer(a, rate) } else { Ok(a) })
-            {
+                .and_then(|a| match want {
+                    Some(f) if a.num_channels() != usize::from(src.channels) => fit_channels(a, f),
+                    _ => Ok(a),
+                }) {
                 Err(e) => Some(e.0),
                 Ok(a) if a.num_channels() != usize::from(src.channels) || a.frames() as u64 != src.frames => {
                     Some("it has changed since the session was saved".to_string())
@@ -244,6 +255,27 @@ mod tests {
             c.gain_db = 3.0;
         }
         m
+    }
+
+    #[test]
+    fn a_mono_file_on_a_stereo_track_and_a_stereo_file_on_a_mono_track_reopen_online() {
+        let root = scratch("fit");
+        write_wav(&root.join("voice.wav"), &tone(48_000, 0.5, 1, 0.05));
+        write_wav(&root.join("music.wav"), &tone(44_100, 0.5, 2, 0.07));
+        let mut m = Multitrack::new("Fit", 48_000, BitDepthSetting::Int24).unwrap_or_else(|e| panic!("{e}"));
+        let st = m.add_track(None, 2).unwrap_or_else(|e| panic!("{e}"));
+        let mo = m.add_track(None, 1).unwrap_or_else(|e| panic!("{e}"));
+        m.add_clip_file(st, &root.join("voice.wav"), 0.0).unwrap_or_else(|e| panic!("{e}"));
+        m.add_clip_file(mo, &root.join("music.wav"), 0.0).unwrap_or_else(|e| panic!("{e}"));
+        let r = m.save_to(&root.join("fit.wcsession")).unwrap_or_else(|e| panic!("{e}"));
+        let (back, msgs) = Multitrack::open_from(&r.path).unwrap_or_else(|e| panic!("{e}"));
+        assert!(msgs.is_empty(), "{msgs:?}");
+        assert!(back.offline_sources().is_empty());
+        for s in &back.session.sources {
+            let (x, y) = (back.session.pool.get(s.id), m.session.pool.get(s.id));
+            assert_eq!(x.map(|a| a.buffer.channels.clone()), y.map(|a| a.buffer.channels.clone()), "audio for {}", s.name);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
