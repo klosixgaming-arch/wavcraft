@@ -490,7 +490,6 @@ impl Store {
         let tmp = dir.join("session.lock.tmp");
         std::fs::write(&tmp, Store::lock_text())?;
         std::fs::rename(&tmp, dir.join(LOCK_FILE))?;
-        let _ = crate::sessions::touch_active(dir);
         let mut packs = HashMap::new();
         for e in std::fs::read_dir(dir)?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -544,6 +543,7 @@ impl Store {
     /// folder when dropped, like any store.
     pub(crate) fn thaw(&self) {
         self.inner.frozen.store(false, Ordering::SeqCst);
+        let _ = crate::sessions::touch_active(&self.inner.dir);
     }
 
     /// The id the next block will get (the journal records it).
