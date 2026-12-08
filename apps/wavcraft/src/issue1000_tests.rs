@@ -81,5 +81,5 @@ fn a_plain_space_press_does_not_record_and_still_reaches_play_stop() {
 fn the_record_offset_preference_row_no_longer_says_placeholder() {
     let app = include_str!("app.rs");
     assert!(!app.contains("Record offset (placeholder"), "the Record offset row still says placeholder");
-    assert!(app.contains("ui.label(\"Record offset\");"), "the Record offset row is missing");
+    assert!(app.contains("ui.label(\"Record offset:\");"), "the Record offset row is missing");
 }

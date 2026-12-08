@@ -115,53 +115,103 @@ fn silence_frames(secs: f64, rate: u32) -> Result<u64, String> {
     Ok((secs * f64::from(rate)).round() as u64)
 }
 
-/// The Preferences dialog's pages (a page for each group of settings that exists today).
+/// The Preferences dialog's pages: Audition's, in its order, plus WavCraft's Loudness page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrefPage {
     General,
-    Data,
-    AutoSave,
-    MediaCache,
-    MarkersMetadata,
-    PlaybackRecording,
-    AudioHardware,
-    SpectralDisplays,
-    TimeDisplay,
-    Loudness,
     Appearance,
     ChannelMapping,
+    AudioHardware,
+    AutoSave,
+    ControlSurface,
+    Data,
+    Effects,
+    MediaCache,
+    Memory,
+    MarkersMetadata,
+    Multitrack,
+    MultitrackClips,
+    PlaybackRecording,
+    SpectralDisplays,
+    TimeDisplay,
+    Video,
+    Loudness,
 }
 
 impl PrefPage {
-    const ALL: [PrefPage; 12] = [
+    /// The page list down the dialog's left side, in Audition's order.
+    const ALL: [PrefPage; 18] = [
         PrefPage::General,
         PrefPage::Appearance,
-        PrefPage::Data,
+        PrefPage::ChannelMapping,
+        PrefPage::AudioHardware,
         PrefPage::AutoSave,
+        PrefPage::ControlSurface,
+        PrefPage::Data,
+        PrefPage::Effects,
         PrefPage::MediaCache,
+        PrefPage::Memory,
         PrefPage::MarkersMetadata,
+        PrefPage::Multitrack,
+        PrefPage::MultitrackClips,
         PrefPage::PlaybackRecording,
         PrefPage::SpectralDisplays,
         PrefPage::TimeDisplay,
+        PrefPage::Video,
         PrefPage::Loudness,
-        PrefPage::AudioHardware,
+    ];
+
+    /// The Edit › Preferences submenu, in Audition's order (General first, then a separator).
+    const MENU: [PrefPage; 18] = [
+        PrefPage::General,
+        PrefPage::Appearance,
         PrefPage::ChannelMapping,
+        PrefPage::AudioHardware,
+        PrefPage::AutoSave,
+        PrefPage::ControlSurface,
+        PrefPage::Data,
+        PrefPage::Effects,
+        PrefPage::MarkersMetadata,
+        PrefPage::MediaCache,
+        PrefPage::Memory,
+        PrefPage::Multitrack,
+        PrefPage::MultitrackClips,
+        PrefPage::PlaybackRecording,
+        PrefPage::SpectralDisplays,
+        PrefPage::TimeDisplay,
+        PrefPage::Video,
+        PrefPage::Loudness,
     ];
 
     fn title(self) -> &'static str {
         match self {
             PrefPage::General => "General",
-            PrefPage::Data => "Data",
-            PrefPage::AutoSave => "Auto Save",
-            PrefPage::MediaCache => "Media and Disk Cache",
-            PrefPage::MarkersMetadata => "Markers and Metadata",
-            PrefPage::PlaybackRecording => "Playback and Recording",
-            PrefPage::AudioHardware => "Audio Hardware",
-            PrefPage::SpectralDisplays => "Spectral Displays",
-            PrefPage::TimeDisplay => "Time Display",
-            PrefPage::Loudness => "Loudness and Diagnostics",
             PrefPage::Appearance => "Appearance",
             PrefPage::ChannelMapping => "Audio Channel Mapping",
+            PrefPage::AudioHardware => "Audio Hardware",
+            PrefPage::AutoSave => "Auto Save",
+            PrefPage::ControlSurface => "Control Surface",
+            PrefPage::Data => "Data",
+            PrefPage::Effects => "Effects",
+            PrefPage::MediaCache => "Media & Disk Cache",
+            PrefPage::Memory => "Memory",
+            PrefPage::MarkersMetadata => "Markers & Metadata",
+            PrefPage::Multitrack => "Multitrack",
+            PrefPage::MultitrackClips => "Multitrack Clips",
+            PrefPage::PlaybackRecording => "Playback and Recording",
+            PrefPage::SpectralDisplays => "Spectral Displays",
+            PrefPage::TimeDisplay => "Time Display",
+            PrefPage::Video => "Video",
+            PrefPage::Loudness => "Loudness",
+        }
+    }
+
+    /// The heading over the page (Audition titles a few pages differently from the list).
+    fn heading(self) -> &'static str {
+        match self {
+            PrefPage::AutoSave => "Auto Save and Backup",
+            PrefPage::PlaybackRecording => "Playback",
+            p => p.title(),
         }
     }
 }
@@ -169,6 +219,8 @@ impl PrefPage {
 /// What a click in the Preferences dialog asks for (carried out after the dialog is drawn).
 enum PrefAction {
     Set(&'static str, String),
+    /// Preferences > General: synchronise selection, zoom and playhead across files (all three).
+    SyncAll(bool),
     LookPreset(settings::Theme, settings::LayoutStyle, settings::UiAccent, settings::SpecPalette),
     ChooseSessionFolder,
     ChooseRecordingsFolder,
@@ -887,6 +939,10 @@ pub struct WaveApp {
     mic_dialog: Option<MicDialog>,
     /// Edit › Preferences…: the page showing while the dialog is up.
     prefs: Option<PrefPage>,
+    /// The settings as they were when Preferences opened: Cancel puts them back (Audition's OK / Cancel).
+    prefs_snapshot: Option<String>,
+    /// A Ctrl+right-click opened the editor's menu while right-click extends the selection.
+    ctrl_context_menu: bool,
     /// Auto Save: the journal writer, and the offer to recover a crashed run's work.
     recovery: Recovery,
     /// The disk figures the Preferences pages show (Auto Save, Media and Disk Cache), made when
@@ -1237,6 +1293,8 @@ impl WaveApp {
             prefs: None,
             recovery,
             prefs_usage: None,
+            prefs_snapshot: None,
+            ctrl_context_menu: false,
             prefs_confirm_cleanup: false,
             applied_look: None,
             applied_palette: Some(initial_palette),
@@ -1712,12 +1770,38 @@ impl WaveApp {
         Ok(msg)
     }
 
-    /// Edit › Preferences…
-    fn open_preferences(&mut self) {
+    /// Edit › Preferences › `page`: the dialog opens on that page. Changes show at once; Cancel
+    /// puts back the settings as they were when it opened, OK keeps them (Audition's behaviour).
+    fn open_preferences_at(&mut self, page: PrefPage) {
         self.devices_rx = Some(crate::player::list_devices_in_background(self.settings.audio_host.clone()));
-        self.prefs.get_or_insert(PrefPage::General);
+        if self.prefs.is_none() {
+            self.prefs_snapshot = Some(self.settings.to_text());
+        }
+        self.prefs = Some(page);
         self.prefs_usage = None;
         self.prefs_confirm_cleanup = false;
+    }
+
+    /// Edit › Preferences (Ctrl+,): the General page.
+    fn open_preferences(&mut self) {
+        self.open_preferences_at(PrefPage::General);
+    }
+
+    /// Close Preferences; `keep` false (Cancel, Escape, the close box) puts the settings back.
+    fn close_preferences(&mut self, keep: bool) {
+        self.prefs = None;
+        self.prefs_usage = None;
+        self.prefs_confirm_cleanup = false;
+        let Some(before) = self.prefs_snapshot.take() else { return };
+        if keep || before == self.settings.to_text() {
+            return;
+        }
+        self.settings = Settings::parse(&before);
+        if let Err(e) = self.save_settings() {
+            self.error = Some(e);
+        }
+        // The look (theme, accent, brightness) follows on the next frame by itself.
+        self.reload_settings();
     }
 
     /// The Preferences dialog: a page list on the left, the page on the right.
@@ -1738,472 +1822,48 @@ impl WaveApp {
         }
         let mut open = true;
         let mut action: Option<PrefAction> = None;
-        egui::Window::new("Preferences").open(&mut open).collapsible(false).default_width(theme::metrics().preferences_dialog_width).show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(130.0);
-                    for p in PrefPage::ALL {
-                        ui.selectable_value(&mut page, p, p.title());
-                    }
+        let mut keep: Option<bool> = None; // Some(true): OK, Some(false): Cancel
+        egui::Window::new("Preferences")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(theme::metrics().preferences_dialog_width)
+            .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    // The page list, framed, as Audition's.
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(theme::metrics().preferences_list_width);
+                            for p in PrefPage::ALL {
+                                ui.selectable_value(&mut page, p, p.title());
+                            }
+                        });
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(page.heading()).strong());
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(theme::metrics().preferences_page_height).auto_shrink([false, true]).show(ui, |ui| {
+                            self.preferences_page(ui, page, &mut action);
+                        });
+                    });
                 });
                 ui.separator();
-                ui.vertical(|ui| {
-                    ui.heading(page.title());
-                    ui.add_space(theme::metrics().space_6);
-                    match page {
-                        PrefPage::General => {
-                            ui.label("Session folder: where an opened file is kept while you work on it.");
-                            ui.monospace(self.sessions.path.display().to_string());
-                            ui.label(format!("({})", self.sessions.source.describe()));
-                            ui.horizontal(|ui| {
-                                if ui.button("Choose…").clicked() {
-                                    action = Some(PrefAction::ChooseSessionFolder);
-                                }
-                                if ui.button("Use the default").clicked() {
-                                    action = Some(PrefAction::Set("session_folder", String::new()));
-                                }
-                            });
-                            ui.add_space(theme::metrics().space_l);
-                            pref_number(ui, "Zoom In / Out factor", "zoom_factor", self.settings.zoom_factor, settings::MIN_ZOOM_FACTOR..=settings::MAX_ZOOM_FACTOR, "x", &mut action);
-                            pref_choice(ui, "Extend selection from", "extend_selection", self.settings.extend_selection.name(), settings::ExtendSelection::ALL.iter().map(|c| c.name()), &mut action);
-                            ui.label("Stored only for now: Shift-click extension is not on this branch.");
-                            pref_check(ui, "Context-sensitive channel editing", "context_channel_editing", self.settings.context_channel_editing, &mut action);
-                            ui.label("Stored only for now: per-channel pointer editing is not on this branch.");
-                            ui.add_space(theme::metrics().space_l);
-                            if ui.button("Reset all preferences").on_hover_text("The settings file is kept aside, not deleted").clicked() {
-                                action = Some(PrefAction::ResetAll);
-                            }
-                        }
-                        PrefPage::AutoSave => {
-                            ui.label("Auto Save writes a recovery journal into the session folder while the document has unsaved work.");
-                            ui.label("After a crash, the next start offers to recover that work.");
-                            pref_check(ui, "Save recovery data while I work", "autosave_enabled", self.settings.autosave_enabled, &mut action);
-                            ui.add_enabled_ui(self.settings.autosave_enabled, |ui| {
-                                let mut secs = self.settings.autosave_interval_secs;
-                                ui.horizontal(|ui| {
-                                    ui.label("Write it at most every");
-                                    if ui.add(egui::DragValue::new(&mut secs).range(settings::INTERVAL_RANGE).suffix(" s")).changed() {
-                                        action = Some(PrefAction::Set("autosave_interval_secs", secs.to_string()));
-                                    }
-                                });
-                            });
-                            let mut days = self.settings.autosave_keep_days;
-                            ui.horizontal(|ui| {
-                                ui.label("Keep old sessions for");
-                                if ui.add(egui::DragValue::new(&mut days).range(settings::KEEP_DAYS_RANGE).suffix(" days")).changed() {
-                                    action = Some(PrefAction::Set("autosave_keep_days", days.to_string()));
-                                }
-                            });
-                            ui.label("\"Clean up old sessions\" on the Media and Disk Cache page removes only sessions this old.");
-                        }
-                        PrefPage::MediaCache => {
-                            ui.label("Session folder: where an opened file's session store is kept while you work on it.");
-                            ui.monospace(self.sessions.path.display().to_string());
-                            ui.label(format!("({})", self.sessions.source.describe()));
-                            ui.horizontal(|ui| {
-                                if ui.button("Choose…").clicked() {
-                                    action = Some(PrefAction::ChooseSessionFolder);
-                                }
-                                if ui.button("Use the default").clicked() {
-                                    action = Some(PrefAction::Set("session_folder", String::new()));
-                                }
-                            });
-                            ui.add_space(theme::metrics().space_m);
-                            let mut custom = self.settings.cache_mb.is_some();
-                            let current = self.settings.cache_mb.unwrap_or(self.settings.cache_bytes() >> 20);
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut custom, "Block cache (RAM)").changed() {
-                                    let value = if custom { current.to_string() } else { "default".to_string() };
-                                    action = Some(PrefAction::Set("cache_mb", value));
-                                }
-                                if custom {
-                                    let mut mb = current;
-                                    if ui.add(egui::DragValue::new(&mut mb).range(settings::CACHE_MB_RANGE).suffix(" MB")).changed() {
-                                        action = Some(PrefAction::Set("cache_mb", mb.to_string()));
-                                    }
-                                } else {
-                                    ui.label(format!("{current} MB (default)"));
-                                }
-                            });
-                            ui.label("A new cache size applies from the next file opened.");
-                            if let Some(u) = &self.prefs_usage {
-                                ui.add_space(theme::metrics().space_m);
-                                ui.label(format!(
-                                    "Sessions on disk: {} using {}. {} can be recovered (never removed here); {} old enough to clean up ({}).",
-                                    u.sessions,
-                                    wavcraft_core::space::format_bytes(u.bytes),
-                                    u.recoverable,
-                                    u.removable,
-                                    wavcraft_core::space::format_bytes(u.removable_bytes)
-                                ));
-                                ui.horizontal(|ui| {
-                                    if self.prefs_confirm_cleanup {
-                                        ui.label(format!("Delete {} session(s) of closed runs, idle {}+ days?", u.removable, self.settings.autosave_keep_days));
-                                        if ui.button("Delete").clicked() {
-                                            action = Some(PrefAction::CleanUp(self.settings.autosave_keep_days));
-                                        }
-                                        if ui.button("Cancel").clicked() {
-                                            action = Some(PrefAction::CancelCleanup);
-                                        }
-                                    } else {
-                                        if ui.add_enabled(u.removable > 0, egui::Button::new("Clean up old sessions…")).clicked() {
-                                            action = Some(PrefAction::AskCleanup);
-                                        }
-                                        if ui.button("Refresh").clicked() {
-                                            action = Some(PrefAction::RefreshUsage);
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                        PrefPage::Data => {
-                            ui.label("Edit crossfades smooth the joins an edit makes (0 turns one off).");
-                            for (label, key, value, default) in [
-                                ("Delete / Cut join (ms)", "crossfade_cut_join_ms", self.settings.cut_join_ms, settings::DEFAULT_CUT_JOIN_MS),
-                                ("Every other edit boundary (ms)", "crossfade_edge_ms", self.settings.edge_ms, settings::DEFAULT_EDGE_MS),
-                            ] {
-                                ui.horizontal(|ui| {
-                                    let mut v = value;
-                                    if ui.add(egui::DragValue::new(&mut v).range(0..=settings::MAX_CROSSFADE_MS).suffix(" ms")).changed() {
-                                        action = Some(PrefAction::Set(key, v.to_string()));
-                                    }
-                                    ui.label(label);
-                                    if value != default && ui.small_button("Default").clicked() {
-                                        action = Some(PrefAction::Set(key, default.to_string()));
-                                    }
-                                });
-                            }
-                            ui.add_space(theme::metrics().space_m);
-                            ui.horizontal(|ui| {
-                                ui.label("Sample rate conversion quality");
-                                egui::ComboBox::from_id_salt("src_quality").selected_text(self.settings.src_quality.name()).show_ui(ui, |ui| {
-                                    for q in settings::SrcQuality::ALL {
-                                        if ui.selectable_label(self.settings.src_quality == q, q.name()).clicked() {
-                                            action = Some(PrefAction::Set("src_quality", q.name().to_string()));
-                                        }
-                                    }
-                                });
-                            });
-                            ui.label("Stored only for now: nothing on this branch converts sample rates yet.");
-                            ui.add_space(theme::metrics().space_m);
-                            ui.label("Float headroom: files are held as 32-bit float, so a level over 0 dBFS inside the editor is kept, not clipped; it is only limited when written to a fixed-point file.");
-                        }
-                        PrefPage::MarkersMetadata => {
-                            ui.label("Saved files: what goes in by default (the save options dialog can override it).");
-                            let mut v = self.settings.save_include_metadata;
-                            if ui.checkbox(&mut v, "Include markers and other metadata").changed() {
-                                action = Some(PrefAction::Set("save_include_metadata", v.to_string()));
-                            }
-                            ui.add_space(theme::metrics().space_6);
-                            ui.label("Marker name pattern ({n} is the marker's number):");
-                            let id = ui.id().with("marker_pattern");
-                            let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| self.settings.marker_name_pattern.clone());
-                            let r = ui.text_edit_singleline(&mut text);
-                            if r.lost_focus() {
-                                action = Some(PrefAction::Set("marker_name_pattern", text.clone()));
-                                ui.data_mut(|d| d.remove::<String>(id));
-                            } else {
-                                ui.data_mut(|d| d.insert_temp(id, text));
-                            }
-                            ui.label(format!("Next marker: {}", self.settings.marker_name(1)));
-                            if self.settings.marker_name_pattern != settings::DEFAULT_MARKER_PATTERN && ui.small_button("Default").clicked() {
-                                action = Some(PrefAction::Set("marker_name_pattern", settings::DEFAULT_MARKER_PATTERN.to_string()));
-                                ui.data_mut(|d| d.remove::<String>(id));
-                            }
-                        }
-                        PrefPage::PlaybackRecording => {
-                            ui.label("Stored only for now: the transport, shuttle and recording features that read these are not on this branch.");
-                            ui.label("Recordings folder: where a new take is saved.");
-                            match crate::recording::record_dir(self.settings.recordings_folder.as_deref()) {
-                                Ok(dir) => ui.monospace(dir.display().to_string()),
-                                Err(why) => ui.monospace(why),
-                            };
-                            ui.horizontal(|ui| {
-                                if ui.button("Choose…").clicked() {
-                                    action = Some(PrefAction::ChooseRecordingsFolder);
-                                }
-                                if ui.button("Default").clicked() {
-                                    action = Some(PrefAction::Set("recordings_folder", String::new()));
-                                }
-                            });
-                            if std::env::var_os("WAVCRAFT_RECORD_DIR").is_some_and(|d| !d.is_empty()) {
-                                ui.label("WAVCRAFT_RECORD_DIR is set and takes the place of this folder.");
-                            }
-                            ui.add_space(theme::metrics().space_m);
-                            ui.horizontal(|ui| {
-                                ui.label("Auto-scroll while playing");
-                                egui::ComboBox::from_id_salt("autoscroll").selected_text(self.settings.autoscroll.name()).show_ui(ui, |ui| {
-                                    for a in settings::AutoScroll::ALL {
-                                        if ui.selectable_label(self.settings.autoscroll == a, a.name()).clicked() {
-                                            action = Some(PrefAction::Set("autoscroll", a.name().to_string()));
-                                        }
-                                    }
-                                });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("J/K/L speed steps");
-                                let id = ui.id().with("jkl_steps");
-                                let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| self.settings.get("jkl_speed_steps").unwrap_or_default());
-                                let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(theme::metrics().text_field_wide_width));
-                                if r.lost_focus() {
-                                    action = Some(PrefAction::Set("jkl_speed_steps", text.clone()));
-                                    ui.data_mut(|d| d.remove::<String>(id));
-                                } else {
-                                    ui.data_mut(|d| d.insert_temp(id, text));
-                                }
-                                ui.label("(slowest first, e.g. 0.5,1,2,4)");
-                            });
-                            for (label, key, value) in [
-                                ("Pre-roll (s)", "preroll_s", self.settings.preroll().as_secs_f32()),
-                                ("Post-roll (s)", "postroll_s", self.settings.postroll().as_secs_f32()),
-                            ] {
-                                let mut v = value;
-                                ui.horizontal(|ui| {
-                                    if ui.add(egui::DragValue::new(&mut v).range(0.0..=settings::MAX_ROLL_S).speed(0.1).suffix(" s")).changed() {
-                                        action = Some(PrefAction::Set(key, v.to_string()));
-                                    }
-                                    ui.label(label);
-                                });
-                            }
-                            let mut off = self.settings.record_offset_ms;
-                            ui.horizontal(|ui| {
-                                let max = settings::MAX_RECORD_OFFSET_MS;
-                                if ui.add(egui::DragValue::new(&mut off).range(-max..=max).suffix(" ms")).changed() {
-                                    action = Some(PrefAction::Set("record_offset_ms", off.to_string()));
-                                }
-                                ui.label("Record offset");
-                            });
-                        }
-                        PrefPage::Appearance => {
-                            pref_choice(ui, "Theme", "theme", self.settings.theme.name(), settings::Theme::ALL.iter().map(|c| c.name()), &mut action);
-                            pref_choice(ui, "UI accent", "ui_accent", self.settings.ui_accent.name(), settings::UiAccent::ALL.iter().map(|c| c.name()), &mut action);
-                            pref_choice(ui, "Window layout", "layout_style", self.settings.layout_style.name(), settings::LayoutStyle::ALL.iter().map(|c| c.name()), &mut action);
-                            pref_choice(ui, "Startup view", "startup_view", self.settings.startup_view.name(), settings::StartupView::ALL.iter().map(|c| c.name()), &mut action);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Quick look:");
-                                for (label, t, lay, acc, sp) in [
-                                    ("Studio Green", settings::Theme::Studio, settings::LayoutStyle::Studio, settings::UiAccent::Green, settings::SpecPalette::Forest),
-                                    ("Studio Blue", settings::Theme::Studio, settings::LayoutStyle::Studio, settings::UiAccent::Blue, settings::SpecPalette::Ember),
-                                    ("Classic Retro", settings::Theme::Classic, settings::LayoutStyle::Studio, settings::UiAccent::Green, settings::SpecPalette::Forest),
-                                    ("Default Dark", settings::Theme::Dark, settings::LayoutStyle::Standard, settings::UiAccent::Blue, settings::SpecPalette::Ember),
-                                    ("Default Light", settings::Theme::Light, settings::LayoutStyle::Standard, settings::UiAccent::Blue, settings::SpecPalette::Ember),
-                                ] {
-                                    if ui
-                                        .selectable_label(
-                                            self.settings.theme == t
-                                                && self.settings.layout_style == lay
-                                                && self.settings.ui_accent == acc
-                                                && self.settings.colors == appearance::Colors::default(),
-                                            label,
-                                        )
-                                        .clicked()
-                                    {
-                                        action = Some(PrefAction::LookPreset(t, lay, acc, sp));
-                                    }
-                                }
-                            });
-                            pref_choice(ui, "Waveform colour", "waveform_colour", self.settings.waveform_colour.name(), settings::WaveColour::ALL.iter().map(|c| c.name()), &mut action);
-                            pref_number(ui, "UI brightness", "ui_brightness", self.settings.ui_brightness, settings::MIN_BRIGHTNESS..=settings::MAX_BRIGHTNESS, "x", &mut action);
-                            pref_number(ui, "UI contrast", "ui_contrast", self.settings.ui_contrast, settings::MIN_CONTRAST..=settings::MAX_CONTRAST, "x", &mut action);
-                            pref_choice(ui, "Spectrogram palette", "spec_palette", self.settings.spec_palette.name(), settings::SpecPalette::ALL.iter().map(|c| c.name()), &mut action);
-                            ui.separator();
-                            ui.label("Colours (a pick overrides the theme's own):");
-                            for (item, key) in appearance::ITEMS.iter().zip(COLOR_KEYS) {
-                                ui.horizontal(|ui| {
-                                    let now = self.settings.colors.get(item).flatten();
-                                    let mut rgb = now.unwrap_or_else(|| default_rgb(item, &self.settings));
-                                    if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                        action = Some(PrefAction::Set(key, appearance::format_hex(rgb)));
-                                    }
-                                    ui.label(format!("{item} ({})", appearance::colour_text(now)));
-                                    if now.is_some() && ui.small_button("Default").clicked() {
-                                        action = Some(PrefAction::Set(key, "default".to_string()));
-                                    }
-                                });
-                            }
-                            ui.separator();
-                            ui.label("Presets:");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("preset name").desired_width(theme::metrics().text_field_medium_width));
-                                if ui.button("Save").clicked() {
-                                    action = Some(PrefAction::Preset("save", self.preset_name.clone()));
-                                }
-                            });
-                            for name in self.settings.preset_names() {
-                                ui.horizontal(|ui| {
-                                    ui.label(&name);
-                                    if ui.small_button("Load").clicked() {
-                                        action = Some(PrefAction::Preset("load", name.clone()));
-                                    }
-                                    if ui.small_button("Delete").clicked() {
-                                        action = Some(PrefAction::Preset("delete", name.clone()));
-                                    }
-                                });
-                            }
-                            ui.label("Everything on this page applies at once.");
-                        }
-                        PrefPage::SpectralDisplays => {
-                            let res: Vec<String> = settings::SPEC_RESOLUTIONS.iter().map(u32::to_string).collect();
-                            pref_choice(ui, "Resolution (FFT length)", "spec_resolution", &self.settings.spec_resolution.to_string(), res.iter().map(String::as_str), &mut action);
-                            pref_number(ui, "dB range", "spec_db_range", self.settings.spec_db_range as f32, settings::MIN_SPEC_DB_RANGE as f32..=settings::MAX_SPEC_DB_RANGE as f32, "dB", &mut action);
-                            ui.label("Resolution and dB range apply to the spectral display at once.");
-                            pref_choice(ui, "Window function", "spec_window", self.settings.spec_window.name(), settings::SpecWindow::ALL.iter().map(|c| c.name()), &mut action);
-                            ui.label("Stored only for now: the display always analyses with a Hann window.");
-                            pref_check(ui, "Play only selected frequencies (placeholder)", "spec_play_selected_freqs", self.settings.spec_play_selected_freqs, &mut action);
-                            ui.label("Stored only: there is no frequency selection to play yet.");
-                        }
-                        PrefPage::TimeDisplay => {
-                            pref_choice(ui, "Default time format", "time_display", self.settings.time_display.name(), TimeFormat::ALL.iter().map(|c| c.name()), &mut action);
-                            ui.label("The ruler, the status bar and the panels use it at once; View › Time Display sets the same.");
-                        }
-                        PrefPage::Loudness => {
-                            pref_number(ui, "Default loudness target", "loudness_target_lufs", self.settings.loudness_target_lufs, settings::MIN_LOUDNESS_TARGET_LUFS..=settings::MAX_LOUDNESS_TARGET_LUFS, "LUFS", &mut action);
-                            pref_number(ui, "Default true-peak ceiling", "true_peak_ceiling_dbtp", self.settings.true_peak_ceiling_dbtp, settings::MIN_TRUE_PEAK_DBTP..=settings::MAX_TRUE_PEAK_DBTP, "dBTP", &mut action);
-                            ui.label("Stored only for now: loudness features read these when they are merged.");
-                        }
-                        PrefPage::AudioHardware => {
-                            let hosts = crate::player::host_names();
-                            let host_now = self.settings.audio_host.clone();
-                            ui.horizontal(|ui| {
-                                ui.label("Audio host");
-                                let shown = if host_now.is_none() { format!("{} (default)", self.player.host) } else { self.player.host.clone() };
-                                egui::ComboBox::from_id_salt("audio_host").width(300.0).selected_text(shown).show_ui(ui, |ui| {
-                                    if ui.selectable_label(host_now.is_none(), settings::SYSTEM_DEFAULT).clicked() {
-                                        action = Some(PrefAction::Set("audio_host", String::new()));
-                                    }
-                                    for name in &hosts {
-                                        if ui.selectable_label(host_now.as_ref() == Some(name), name).clicked() {
-                                            action = Some(PrefAction::Set("audio_host", name.clone()));
-                                        }
-                                    }
-                                });
-                                if hosts.len() < 2 {
-                                    ui.weak("(the only one this system offers)");
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Buffer size");
-                                let shown = self.settings.buffer_frames.map_or(settings::DEVICE_DEFAULT.to_string(), |n| format!("{n} frames"));
-                                egui::ComboBox::from_id_salt("buffer_frames").width(300.0).selected_text(shown).show_ui(ui, |ui| {
-                                    if ui.selectable_label(self.settings.buffer_frames.is_none(), settings::DEVICE_DEFAULT).clicked() {
-                                        action = Some(PrefAction::Set("buffer_frames", String::new()));
-                                    }
-                                    for n in self.player.buffer_range.map(wavcraft_core::chanmap::buffer_choices).unwrap_or_default() {
-                                        if ui.selectable_label(self.settings.buffer_frames == Some(n), format!("{n} frames")).clicked() {
-                                            action = Some(PrefAction::Set("buffer_frames", n.to_string()));
-                                        }
-                                    }
-                                });
-                            });
-                            ui.weak("The buffer size is applied when the output reopens (now, and when you change the device).");
-                            for (label, key, list, now) in [
-                                ("Output", "output_device", &self.devices.output, &self.settings.output_device),
-                                ("Input (for recording)", "input_device", &self.devices.input, &self.settings.input_device),
-                            ] {
-                                let shown = now.clone().unwrap_or_else(|| settings::SYSTEM_DEFAULT.to_string());
-                                let gone = now.as_ref().is_some_and(|n| !list.contains(n));
-                                ui.horizontal(|ui| {
-                                    ui.label(label);
-                                    egui::ComboBox::from_id_salt(key)
-                                        .width(300.0)
-                                        .selected_text(if gone { format!("{shown} (not connected)") } else { shown.clone() })
-                                        .show_ui(ui, |ui| {
-                                            if ui.selectable_label(now.is_none(), settings::SYSTEM_DEFAULT).clicked() {
-                                                action = Some(PrefAction::Set(key, String::new()));
-                                            }
-                                            for name in list.iter() {
-                                                if ui.selectable_label(now.as_ref() == Some(name), name).clicked() {
-                                                    action = Some(PrefAction::Set(key, name.clone()));
-                                                }
-                                            }
-                                        });
-                                });
-                            }
-                            ui.horizontal(|ui| {
-                                if ui.button("Refresh the device lists").clicked() {
-                                    action = Some(PrefAction::RefreshDevices);
-                                }
-                                if self.devices_rx.is_some() {
-                                    ui.spinner();
-                                    ui.label("Looking for devices…");
-                                }
-                            });
-                            ui.add_space(theme::metrics().space_6);
-                            match &self.player.error {
-                                Some(e) => ui.colored_label(theme::pal().cursor, format!("No sound: {e}")),
-                                None => ui.label(format!(
-                                    "Playing on: {} ({}, {} channels, buffer {})",
-                                    self.player.device,
-                                    self.player.host,
-                                    self.player.out_channels,
-                                    self.player.buffer.map_or("device default".to_string(), |n| format!("{n} frames"))
-                                )),
-                            };
-                        }
-                        PrefPage::ChannelMapping => {
-                            let doc_channels = self.doc.as_ref().map_or(2, |d| d.state.channel_count()).max(1);
-                            let out_channels = self.player.out_channels.max(2);
-                            ui.label("Output: which device output plays each channel of the open file.");
-                            if self.settings.output_map.is_default() {
-                                ui.weak("Automatic (a mono file on both speakers, stereo on outputs 1 and 2). Choose any output to set a map.");
-                            }
-                            for c in 0..doc_channels {
-                                let now = self.settings.output_map.get(c);
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("File channel {}", c + 1));
-                                    let shown = match (now, self.settings.output_map.is_default()) {
-                                        (Some(t), _) => format!("Output {}", t + 1),
-                                        (None, true) => "Automatic".to_string(),
-                                        (None, false) => "Not played".to_string(),
-                                    };
-                                    egui::ComboBox::from_id_salt(("out_map", c)).selected_text(shown).show_ui(ui, |ui| {
-                                        if ui.selectable_label(now.is_none(), "Not played").clicked() {
-                                            action =
-                                                Some(PrefAction::Set("output_map", map_text_with(&self.settings.output_map, c, None, doc_channels)));
-                                        }
-                                        for t in 0..out_channels {
-                                            if ui.selectable_label(now == Some(t), format!("Output {}", t + 1)).clicked() {
-                                                action = Some(PrefAction::Set(
-                                                    "output_map",
-                                                    map_text_with(&self.settings.output_map, c, Some(t), doc_channels),
-                                                ));
-                                            }
-                                        }
-                                    });
-                                });
-                            }
-                            ui.add_space(theme::metrics().space_10);
-                            ui.label("Input: which record channel each device input is recorded to (used by recording).");
-                            for i in 0..2usize {
-                                let now = self.settings.input_map.get(i);
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("Device input {}", i + 1));
-                                    let shown = now.map_or("Automatic".to_string(), |t| format!("Channel {}", t + 1));
-                                    egui::ComboBox::from_id_salt(("in_map", i)).selected_text(shown).show_ui(ui, |ui| {
-                                        if ui.selectable_label(now.is_none(), "Automatic").clicked() {
-                                            action = Some(PrefAction::Set("input_map", map_text_with(&self.settings.input_map, i, None, 0)));
-                                        }
-                                        for t in 0..2usize {
-                                            if ui.selectable_label(now == Some(t), format!("Channel {}", t + 1)).clicked() {
-                                                action = Some(PrefAction::Set("input_map", map_text_with(&self.settings.input_map, i, Some(t), 0)));
-                                            }
-                                        }
-                                    });
-                                });
-                            }
-                            ui.add_space(theme::metrics().space_6);
-                            if ui.button("Back to automatic").clicked() {
-                                action = Some(PrefAction::ClearMaps);
-                            }
-                        }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = Some(false);
+                    }
+                    if ui.add(egui::Button::new("OK").min_size(vec2(theme::metrics().preferences_ok_width, 0.0))).clicked() {
+                        keep = Some(true);
                     }
                 });
             });
-        });
-        self.prefs = open.then_some(page);
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && !ctx.text_edit_focused() {
+            keep = Some(false);
+        }
+        self.prefs = Some(page);
         if !open {
-            self.prefs_usage = None;
-            self.prefs_confirm_cleanup = false;
+            // The close box is Cancel, as in Audition.
+            keep = Some(false);
         }
         let result = match action {
             Some(PrefAction::Set(key, value)) => {
@@ -2259,10 +1919,696 @@ impl WaveApp {
                 self.prefs_usage = None;
                 Ok(())
             }
+            Some(PrefAction::SyncAll(on)) => {
+                self.settings.sync.selection = on;
+                self.settings.sync.zoom = on;
+                self.settings.sync.playhead = on;
+                self.save_settings()
+            }
             None => Ok(()),
         };
         if let Err(e) = result {
             self.error = Some(e);
+        }
+        if let Some(k) = keep {
+            self.close_preferences(k);
+        }
+    }
+
+    /// One Preferences page, laid out as Audition's page of the same name. Each control asks for a
+    /// change through `action`; the dialog applies it at once (Cancel puts everything back).
+    fn preferences_page(&mut self, ui: &mut egui::Ui, page: PrefPage, action: &mut Option<PrefAction>) {
+        let m = theme::metrics();
+        let not_yet = |ui: &mut egui::Ui, what: &str| {
+            ui.weak(format!("WavCraft has no {what} settings yet."));
+        };
+        match page {
+            PrefPage::General => {
+                // Zoom Factor (Time): how much one wheel notch zooms, as a percentage (Audition's 33 %
+                // is WavCraft's default Zoom In / Out factor of 2).
+                ui.horizontal(|ui| {
+                    ui.label("Zoom Factor (Time):");
+                    let notch = |f: f32| ((crate::wheel::notch_zoom(f) - 1.0) * 100.0).round() as f32;
+                    let mut pct = notch(self.settings.zoom_factor);
+                    let lo = notch(settings::MIN_ZOOM_FACTOR);
+                    let hi = notch(settings::MAX_ZOOM_FACTOR);
+                    if ui.add(egui::DragValue::new(&mut pct).range(lo..=hi).speed(1.0).max_decimals(0)).changed() {
+                        let factor = (1.0 + f64::from(pct) / 100.0).powf(1.0 / crate::wheel::NOTCH_SHARE) as f32;
+                        let factor = factor.clamp(settings::MIN_ZOOM_FACTOR, settings::MAX_ZOOM_FACTOR);
+                        *action = Some(PrefAction::Set("zoom_factor", factor.to_string()));
+                    }
+                    ui.label("%");
+                });
+                pref_check(ui, "Allow context-sensitive channel editing", "context_channel_editing", self.settings.context_channel_editing, action);
+                let s = self.settings.sync;
+                let mut sync = s.selection && s.zoom && s.playhead;
+                if ui.checkbox(&mut sync, "Synchronize selection, zoom level, and playhead across files in the Waveform Editor").changed() {
+                    *action = Some(PrefAction::SyncAll(sync));
+                }
+                ui.add_space(m.space_s);
+                pref_group(ui, "Editor Panel Context Clicking", |ui| {
+                    let menu = self.settings.right_click_menu;
+                    if ui.radio(menu, "Context Menu (use Shift+Click to extend selection)").clicked() && !menu {
+                        *action = Some(PrefAction::Set("right_click", "menu".to_string()));
+                    }
+                    if ui.radio(!menu, "Extend Selection (hold Ctrl for context menu)").clicked() && menu {
+                        *action = Some(PrefAction::Set("right_click", "extend".to_string()));
+                    }
+                });
+                pref_group(ui, "Mouse Wheel Zoom", |ui| {
+                    let at_playhead = self.settings.wheel_zoom_playhead;
+                    if ui.radio(!at_playhead, "Zoom at mouse position (hold Ctrl over timeline ruler to zoom at playhead)").clicked() && at_playhead {
+                        *action = Some(PrefAction::Set("wheel_zoom", "pointer".to_string()));
+                    }
+                    if ui.radio(at_playhead, "Zoom at playhead (hold Ctrl over timeline ruler to zoom at mouse position)").clicked() && !at_playhead {
+                        *action = Some(PrefAction::Set("wheel_zoom", "playhead".to_string()));
+                    }
+                });
+                pref_choice(
+                    ui,
+                    "Shift+Click extends the selection from",
+                    "extend_selection",
+                    self.settings.extend_selection.name(),
+                    settings::ExtendSelection::ALL.iter().map(|c| c.name()),
+                    action,
+                );
+                ui.add_space(m.space_m);
+                if ui.button("Reset All Preferences").on_hover_text("The settings file is kept aside, not deleted").clicked() {
+                    *action = Some(PrefAction::ResetAll);
+                }
+            }
+            PrefPage::Appearance => {
+                ui.horizontal(|ui| {
+                    ui.label("Presets:");
+                    let names = self.settings.preset_names();
+                    egui::ComboBox::from_id_salt("pref-look-presets").selected_text("(Default)").show_ui(ui, |ui| {
+                        for name in &names {
+                            if ui.selectable_label(false, name).clicked() {
+                                *action = Some(PrefAction::Preset("load", name.clone()));
+                            }
+                        }
+                    });
+                    ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("preset name").desired_width(m.text_field_medium_width));
+                    if ui.button("Save").clicked() {
+                        *action = Some(PrefAction::Preset("save", self.preset_name.clone()));
+                    }
+                    if ui.add_enabled(names.contains(&self.preset_name), egui::Button::new("Delete")).clicked() {
+                        *action = Some(PrefAction::Preset("delete", self.preset_name.clone()));
+                    }
+                });
+                let tab_id = ui.id().with("pref-look-tab");
+                let mut general = ui.data(|d| d.get_temp::<bool>(tab_id)).unwrap_or(false);
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(!general, "Editor Panel").clicked() {
+                        general = false;
+                    }
+                    if ui.selectable_label(general, "General").clicked() {
+                        general = true;
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(tab_id, general));
+                if general {
+                    pref_group(ui, "Brightness", |ui| {
+                        pref_number(
+                            ui,
+                            "Darker … Lighter",
+                            "ui_brightness",
+                            self.settings.ui_brightness,
+                            settings::MIN_BRIGHTNESS..=settings::MAX_BRIGHTNESS,
+                            "x",
+                            action,
+                        );
+                        if ui.button("Default").clicked() {
+                            *action = Some(PrefAction::Set("ui_brightness", settings::DEFAULT_BRIGHTNESS.to_string()));
+                        }
+                    });
+                    pref_group(ui, "Highlight Color", |ui| {
+                        pref_choice(
+                            ui,
+                            "Interactive Controls:",
+                            "ui_accent",
+                            self.settings.ui_accent.name(),
+                            settings::UiAccent::ALL.iter().map(|c| c.name()),
+                            action,
+                        );
+                    });
+                    pref_group(ui, "WavCraft", |ui| {
+                        pref_choice(ui, "Theme:", "theme", self.settings.theme.name(), settings::Theme::ALL.iter().map(|c| c.name()), action);
+                        pref_choice(
+                            ui,
+                            "Window layout:",
+                            "layout_style",
+                            self.settings.layout_style.name(),
+                            settings::LayoutStyle::ALL.iter().map(|c| c.name()),
+                            action,
+                        );
+                        pref_choice(
+                            ui,
+                            "Startup view:",
+                            "startup_view",
+                            self.settings.startup_view.name(),
+                            settings::StartupView::ALL.iter().map(|c| c.name()),
+                            action,
+                        );
+                        pref_number(
+                            ui,
+                            "Contrast",
+                            "ui_contrast",
+                            self.settings.ui_contrast,
+                            settings::MIN_CONTRAST..=settings::MAX_CONTRAST,
+                            "x",
+                            action,
+                        );
+                        pref_choice(
+                            ui,
+                            "Spectrogram palette:",
+                            "spec_palette",
+                            self.settings.spec_palette.name(),
+                            settings::SpecPalette::ALL.iter().map(|c| c.name()),
+                            action,
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Quick look:");
+                            for (label, t, lay, acc, sp) in [
+                                (
+                                    "Studio Green",
+                                    settings::Theme::Studio,
+                                    settings::LayoutStyle::Studio,
+                                    settings::UiAccent::Green,
+                                    settings::SpecPalette::Forest,
+                                ),
+                                (
+                                    "Studio Blue",
+                                    settings::Theme::Studio,
+                                    settings::LayoutStyle::Studio,
+                                    settings::UiAccent::Blue,
+                                    settings::SpecPalette::Ember,
+                                ),
+                                (
+                                    "Classic Retro",
+                                    settings::Theme::Classic,
+                                    settings::LayoutStyle::Studio,
+                                    settings::UiAccent::Green,
+                                    settings::SpecPalette::Forest,
+                                ),
+                                (
+                                    "Default Dark",
+                                    settings::Theme::Dark,
+                                    settings::LayoutStyle::Standard,
+                                    settings::UiAccent::Blue,
+                                    settings::SpecPalette::Ember,
+                                ),
+                                (
+                                    "Default Light",
+                                    settings::Theme::Light,
+                                    settings::LayoutStyle::Standard,
+                                    settings::UiAccent::Blue,
+                                    settings::SpecPalette::Ember,
+                                ),
+                            ] {
+                                let on = self.settings.theme == t
+                                    && self.settings.layout_style == lay
+                                    && self.settings.ui_accent == acc
+                                    && self.settings.colors == appearance::Colors::default();
+                                if ui.selectable_label(on, label).clicked() {
+                                    *action = Some(PrefAction::LookPreset(t, lay, acc, sp));
+                                }
+                            }
+                        });
+                    });
+                } else {
+                    pref_group(ui, "Colors", |ui| {
+                        pref_choice(
+                            ui,
+                            "Waveform colour set:",
+                            "waveform_colour",
+                            self.settings.waveform_colour.name(),
+                            settings::WaveColour::ALL.iter().map(|c| c.name()),
+                            action,
+                        );
+                        egui::Grid::new("pref-colours").num_columns(3).spacing([m.space_m, m.space_s]).show(ui, |ui| {
+                            for (item, title) in [
+                                ("waveform", "Waveform Foreground:"),
+                                ("background", "Waveform Background:"),
+                                ("selection", "Waveform Selection:"),
+                                ("playhead", "Playhead:"),
+                                ("cursor", "Cursor:"),
+                            ] {
+                                let Some(key) = appearance::ITEMS.iter().position(|i| *i == item).and_then(|i| COLOR_KEYS.get(i)) else { continue };
+                                let now = self.settings.colors.get(item).flatten();
+                                let mut rgb = now.unwrap_or_else(|| default_rgb(item, &self.settings));
+                                ui.label(title);
+                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                    *action = Some(PrefAction::Set(key, appearance::format_hex(rgb)));
+                                }
+                                if now.is_some() && ui.small_button("Default").clicked() {
+                                    *action = Some(PrefAction::Set(key, "default".to_string()));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
+            }
+            PrefPage::ChannelMapping => {
+                let doc_channels = self.doc.as_ref().map_or(2, |d| d.state.channel_count()).max(1);
+                let out_channels = self.player.out_channels.max(2);
+                let names = ["[L]", "[R]", "[C]", "[LFE]", "[Ls]", "[Rs]"];
+                let tag = |c: usize| names.get(c).map_or(String::new(), |n| format!(" {n}"));
+                pref_group(ui, "Default Stereo Input", |ui| {
+                    ui.label(format!("Device: {}", self.settings.input_device.clone().unwrap_or_else(|| settings::SYSTEM_DEFAULT.to_string())));
+                    egui::Grid::new("pref-in-map").num_columns(2).striped(true).show(ui, |ui| {
+                        ui.strong("Device Channels");
+                        ui.strong("File Channels");
+                        ui.end_row();
+                        for i in 0..2usize {
+                            let now = self.settings.input_map.get(i);
+                            ui.label(format!("Input {}", i + 1));
+                            let shown = now.map_or("Automatic".to_string(), |t| format!("{}{}", t + 1, tag(t)));
+                            egui::ComboBox::from_id_salt(("in_map", i)).selected_text(shown).show_ui(ui, |ui| {
+                                if ui.selectable_label(now.is_none(), "Automatic").clicked() {
+                                    *action = Some(PrefAction::Set("input_map", map_text_with(&self.settings.input_map, i, None, 0)));
+                                }
+                                for t in 0..2usize {
+                                    if ui.selectable_label(now == Some(t), format!("{}{}", t + 1, tag(t))).clicked() {
+                                        *action = Some(PrefAction::Set("input_map", map_text_with(&self.settings.input_map, i, Some(t), 0)));
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+                pref_group(ui, "Output", |ui| {
+                    ui.label(format!("Device: {}", self.player.device));
+                    egui::Grid::new("pref-out-map").num_columns(2).striped(true).show(ui, |ui| {
+                        ui.strong("File Channels");
+                        ui.strong("Device Channels");
+                        ui.end_row();
+                        for c in 0..doc_channels {
+                            let now = self.settings.output_map.get(c);
+                            ui.label(format!("{}{}", c + 1, tag(c)));
+                            let shown = match (now, self.settings.output_map.is_default()) {
+                                (Some(t), _) => format!("{} {}", self.player.device, t + 1),
+                                (None, true) => "Automatic".to_string(),
+                                (None, false) => "(Unavailable)".to_string(),
+                            };
+                            egui::ComboBox::from_id_salt(("out_map", c)).selected_text(shown).show_ui(ui, |ui| {
+                                if ui.selectable_label(now.is_none(), "(Unavailable)").clicked() {
+                                    *action = Some(PrefAction::Set("output_map", map_text_with(&self.settings.output_map, c, None, doc_channels)));
+                                }
+                                for t in 0..out_channels {
+                                    if ui.selectable_label(now == Some(t), format!("{} {}", self.player.device, t + 1)).clicked() {
+                                        *action =
+                                            Some(PrefAction::Set("output_map", map_text_with(&self.settings.output_map, c, Some(t), doc_channels)));
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+                if ui.button("Back to automatic").clicked() {
+                    *action = Some(PrefAction::ClearMaps);
+                }
+            }
+            PrefPage::AudioHardware => {
+                let hosts = crate::player::host_names();
+                let host_now = self.settings.audio_host.clone();
+                egui::Grid::new("pref-hw").num_columns(2).spacing([m.space_m, m.space_s]).show(ui, |ui| {
+                    ui.label("Device Class:");
+                    let shown = if host_now.is_none() { format!("{} (default)", self.player.host) } else { self.player.host.clone() };
+                    egui::ComboBox::from_id_salt("audio_host").width(m.preferences_field_width).selected_text(shown).show_ui(ui, |ui| {
+                        if ui.selectable_label(host_now.is_none(), settings::SYSTEM_DEFAULT).clicked() {
+                            *action = Some(PrefAction::Set("audio_host", String::new()));
+                        }
+                        for name in &hosts {
+                            if ui.selectable_label(host_now.as_ref() == Some(name), name).clicked() {
+                                *action = Some(PrefAction::Set("audio_host", name.clone()));
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    for (label, key, list, now) in [
+                        ("Default Input:", "input_device", &self.devices.input, &self.settings.input_device),
+                        ("Default Output:", "output_device", &self.devices.output, &self.settings.output_device),
+                    ] {
+                        let shown = now.clone().unwrap_or_else(|| settings::SYSTEM_DEFAULT.to_string());
+                        let gone = now.as_ref().is_some_and(|n| !list.contains(n));
+                        ui.label(label);
+                        egui::ComboBox::from_id_salt(key)
+                            .width(m.preferences_field_width)
+                            .selected_text(if gone { format!("{shown} (not connected)") } else { shown.clone() })
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(now.is_none(), settings::SYSTEM_DEFAULT).clicked() {
+                                    *action = Some(PrefAction::Set(key, String::new()));
+                                }
+                                for name in list.iter() {
+                                    if ui.selectable_label(now.as_ref() == Some(name), name).clicked() {
+                                        *action = Some(PrefAction::Set(key, name.clone()));
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                    }
+                    ui.label("Latency:");
+                    let shown = self.settings.buffer_frames.map_or(settings::DEVICE_DEFAULT.to_string(), |n| format!("{n} frames"));
+                    egui::ComboBox::from_id_salt("buffer_frames").width(m.preferences_field_width).selected_text(shown).show_ui(ui, |ui| {
+                        if ui.selectable_label(self.settings.buffer_frames.is_none(), settings::DEVICE_DEFAULT).clicked() {
+                            *action = Some(PrefAction::Set("buffer_frames", String::new()));
+                        }
+                        for n in self.player.buffer_range.map(wavcraft_core::chanmap::buffer_choices).unwrap_or_default() {
+                            if ui.selectable_label(self.settings.buffer_frames == Some(n), format!("{n} frames")).clicked() {
+                                *action = Some(PrefAction::Set("buffer_frames", n.to_string()));
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh").on_hover_text("Look for devices again").clicked() {
+                        *action = Some(PrefAction::RefreshDevices);
+                    }
+                    if self.devices_rx.is_some() {
+                        ui.spinner();
+                        ui.label("Looking for devices…");
+                    }
+                });
+                match &self.player.error {
+                    Some(e) => ui.colored_label(theme::pal().cursor, format!("No sound: {e}")),
+                    None => ui.weak(format!(
+                        "Playing on {} ({}, {} channels, buffer {}).",
+                        self.player.device,
+                        self.player.host,
+                        self.player.out_channels,
+                        self.player.buffer.map_or("device default".to_string(), |n| format!("{n} frames"))
+                    )),
+                };
+            }
+            PrefPage::AutoSave => {
+                ui.horizontal(|ui| {
+                    let mut on = self.settings.autosave_enabled;
+                    if ui.checkbox(&mut on, "Auto save recovery data every").changed() {
+                        *action = Some(PrefAction::Set("autosave_enabled", on.to_string()));
+                    }
+                    let mut minutes = self.settings.autosave_interval_secs as f64 / 60.0;
+                    let lo = *settings::INTERVAL_RANGE.start() as f64 / 60.0;
+                    let hi = *settings::INTERVAL_RANGE.end() as f64 / 60.0;
+                    let r = ui.add_enabled(on, egui::DragValue::new(&mut minutes).range(lo..=hi).speed(0.1).max_decimals(1));
+                    if r.changed() {
+                        *action = Some(PrefAction::Set("autosave_interval_secs", ((minutes * 60.0).round() as u64).to_string()));
+                    }
+                    ui.label("minutes");
+                });
+                pref_group(ui, "Recovery Sessions", |ui| {
+                    let mut days = self.settings.autosave_keep_days;
+                    ui.horizontal(|ui| {
+                        ui.label("Keep old sessions for");
+                        if ui.add(egui::DragValue::new(&mut days).range(settings::KEEP_DAYS_RANGE)).changed() {
+                            *action = Some(PrefAction::Set("autosave_keep_days", days.to_string()));
+                        }
+                        ui.label("days");
+                    });
+                    ui.weak("After a crash, the next start offers to recover unsaved work. Media & Disk Cache cleans up sessions older than this.");
+                });
+            }
+            PrefPage::ControlSurface => not_yet(ui, "control surface"),
+            PrefPage::Data => {
+                for (label, key, value, default) in [
+                    (
+                        "Smooth delete/cut boundaries with crossfades of",
+                        "crossfade_cut_join_ms",
+                        self.settings.cut_join_ms,
+                        settings::DEFAULT_CUT_JOIN_MS,
+                    ),
+                    ("Smooth all edit boundaries by crossfading", "crossfade_edge_ms", self.settings.edge_ms, settings::DEFAULT_EDGE_MS),
+                ] {
+                    ui.horizontal(|ui| {
+                        let mut on = value > 0;
+                        if ui.checkbox(&mut on, label).changed() {
+                            *action = Some(PrefAction::Set(key, if on { default.max(1).to_string() } else { "0".to_string() }));
+                        }
+                        let mut v = value;
+                        if ui.add_enabled(on, egui::DragValue::new(&mut v).range(1..=settings::MAX_CROSSFADE_MS)).changed() {
+                            *action = Some(PrefAction::Set(key, v.to_string()));
+                        }
+                        ui.label("ms");
+                    });
+                }
+                pref_group(ui, "Sample Rate Conversion", |ui| {
+                    pref_choice(
+                        ui,
+                        "Quality:",
+                        "src_quality",
+                        self.settings.src_quality.name(),
+                        settings::SrcQuality::ALL.iter().map(|q| q.name()),
+                        action,
+                    );
+                });
+            }
+            PrefPage::Effects => not_yet(ui, "effects"),
+            PrefPage::MediaCache => {
+                pref_group(ui, "WavCraft Audio Disk Cache", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Primary Temp:");
+                        ui.monospace(self.sessions.path.display().to_string());
+                    });
+                    ui.weak(format!("({})", self.sessions.source.describe()));
+                    ui.horizontal(|ui| {
+                        if ui.button("Browse...").clicked() {
+                            *action = Some(PrefAction::ChooseSessionFolder);
+                        }
+                        if ui.button("Default").clicked() {
+                            *action = Some(PrefAction::Set("session_folder", String::new()));
+                        }
+                    });
+                });
+                if let Some(u) = &self.prefs_usage {
+                    pref_group(ui, "Cached Sessions", |ui| {
+                        ui.label(format!(
+                            "{} sessions using {}. {} can be recovered (never removed here); {} old enough to clean up ({}).",
+                            u.sessions,
+                            wavcraft_core::space::format_bytes(u.bytes),
+                            u.recoverable,
+                            u.removable,
+                            wavcraft_core::space::format_bytes(u.removable_bytes)
+                        ));
+                        ui.horizontal(|ui| {
+                            if self.prefs_confirm_cleanup {
+                                ui.label(format!(
+                                    "Delete {} session(s) of closed runs, idle {}+ days?",
+                                    u.removable, self.settings.autosave_keep_days
+                                ));
+                                if ui.button("Delete").clicked() {
+                                    *action = Some(PrefAction::CleanUp(self.settings.autosave_keep_days));
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    *action = Some(PrefAction::CancelCleanup);
+                                }
+                            } else {
+                                if ui.add_enabled(u.removable > 0, egui::Button::new("Clean Up Old Sessions…")).clicked() {
+                                    *action = Some(PrefAction::AskCleanup);
+                                }
+                                if ui.button("Refresh").clicked() {
+                                    *action = Some(PrefAction::RefreshUsage);
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+            PrefPage::Memory => {
+                if let Some(bytes) = wavcraft_core::store::physical_memory() {
+                    ui.label(format!("Installed RAM: {}", wavcraft_core::space::format_bytes(bytes)));
+                }
+                let mut custom = self.settings.cache_mb.is_some();
+                let current = self.settings.cache_mb.unwrap_or(self.settings.cache_bytes() >> 20);
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut custom, "RAM reserved for the block cache:").changed() {
+                        let value = if custom { current.to_string() } else { "default".to_string() };
+                        *action = Some(PrefAction::Set("cache_mb", value));
+                    }
+                    if custom {
+                        let mut mb = current;
+                        if ui.add(egui::DragValue::new(&mut mb).range(settings::CACHE_MB_RANGE).suffix(" MB")).changed() {
+                            *action = Some(PrefAction::Set("cache_mb", mb.to_string()));
+                        }
+                    } else {
+                        ui.label(format!("{current} MB (default)"));
+                    }
+                });
+                ui.weak("A new size applies from the next file opened.");
+            }
+            PrefPage::MarkersMetadata => {
+                let mut v = self.settings.save_include_metadata;
+                if ui.checkbox(&mut v, "Include markers and metadata by default on Save As / Export").changed() {
+                    *action = Some(PrefAction::Set("save_include_metadata", v.to_string()));
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Default Name For New Cue Markers:");
+                    let id = ui.id().with("marker_pattern");
+                    let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| self.settings.marker_name_pattern.clone());
+                    let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(m.text_field_medium_width));
+                    if r.lost_focus() {
+                        *action = Some(PrefAction::Set("marker_name_pattern", text.clone()));
+                        ui.data_mut(|d| d.remove::<String>(id));
+                    } else {
+                        ui.data_mut(|d| d.insert_temp(id, text));
+                    }
+                    if self.settings.marker_name_pattern != settings::DEFAULT_MARKER_PATTERN && ui.small_button("Default").clicked() {
+                        *action = Some(PrefAction::Set("marker_name_pattern", settings::DEFAULT_MARKER_PATTERN.to_string()));
+                        ui.data_mut(|d| d.remove::<String>(id));
+                    }
+                });
+                ui.weak(format!("{{n}} is the marker's number. Next marker: {}", self.settings.marker_name(1)));
+            }
+            PrefPage::Multitrack => not_yet(ui, "Multitrack"),
+            PrefPage::MultitrackClips => not_yet(ui, "Multitrack clip"),
+            PrefPage::PlaybackRecording => {
+                pref_group(ui, "Auto-Scroll", |ui| {
+                    let now = self.settings.autoscroll;
+                    let on = now != settings::AutoScroll::Off;
+                    ui.horizontal(|ui| {
+                        ui.label("Scroll type in Waveform Editor:");
+                        for (choice, label) in [(settings::AutoScroll::Pagewise, "Pagewise"), (settings::AutoScroll::Centred, "Centered")] {
+                            if ui.add_enabled(on, egui::RadioButton::new(now == choice, label)).clicked() {
+                                *action = Some(PrefAction::Set("autoscroll", choice.name().to_string()));
+                            }
+                        }
+                    });
+                    let mut enabled = on;
+                    if ui.checkbox(&mut enabled, "Enable auto-scroll when starting playback or recording").changed() {
+                        let next = if enabled { settings::AutoScroll::Pagewise } else { settings::AutoScroll::Off };
+                        *action = Some(PrefAction::Set("autoscroll", next.name().to_string()));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("JKL Shuttle Speeds:");
+                    let id = ui.id().with("jkl_steps");
+                    let mut text =
+                        ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| self.settings.get("jkl_speed_steps").unwrap_or_default());
+                    let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(m.text_field_wide_width));
+                    if r.lost_focus() {
+                        *action = Some(PrefAction::Set("jkl_speed_steps", text.clone()));
+                        ui.data_mut(|d| d.remove::<String>(id));
+                    } else {
+                        ui.data_mut(|d| d.insert_temp(id, text));
+                    }
+                    ui.weak("(slowest first, e.g. 0.5,1,2,4)");
+                });
+                ui.add_space(m.space_s);
+                ui.label(egui::RichText::new("Recording").strong());
+                ui.separator();
+                pref_group(ui, "Punch and Roll", |ui| {
+                    for (label, key, value) in [
+                        ("Pre-roll duration:", "preroll_s", self.settings.preroll().as_secs_f32()),
+                        ("Post-roll duration:", "postroll_s", self.settings.postroll().as_secs_f32()),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            let mut v = value;
+                            if ui.add(egui::DragValue::new(&mut v).range(0.0..=settings::MAX_ROLL_S).speed(0.1).max_decimals(1)).changed() {
+                                *action = Some(PrefAction::Set(key, v.to_string()));
+                            }
+                            ui.label("s");
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Record offset:");
+                        let mut off = self.settings.record_offset_ms;
+                        let max = settings::MAX_RECORD_OFFSET_MS;
+                        if ui.add(egui::DragValue::new(&mut off).range(-max..=max)).changed() {
+                            *action = Some(PrefAction::Set("record_offset_ms", off.to_string()));
+                        }
+                        ui.label("ms");
+                    });
+                });
+                pref_group(ui, "Recordings Folder", |ui| {
+                    match crate::recording::record_dir(self.settings.recordings_folder.as_deref()) {
+                        Ok(dir) => ui.monospace(dir.display().to_string()),
+                        Err(why) => ui.monospace(why),
+                    };
+                    ui.horizontal(|ui| {
+                        if ui.button("Browse...").clicked() {
+                            *action = Some(PrefAction::ChooseRecordingsFolder);
+                        }
+                        if ui.button("Default").clicked() {
+                            *action = Some(PrefAction::Set("recordings_folder", String::new()));
+                        }
+                    });
+                    if std::env::var_os("WAVCRAFT_RECORD_DIR").is_some_and(|d| !d.is_empty()) {
+                        ui.weak("WAVCRAFT_RECORD_DIR is set and takes the place of this folder.");
+                    }
+                });
+            }
+            PrefPage::SpectralDisplays => {
+                pref_choice(
+                    ui,
+                    "Windowing Function:",
+                    "spec_window",
+                    self.settings.spec_window.name(),
+                    settings::SpecWindow::ALL.iter().map(|c| c.name()),
+                    action,
+                );
+                pref_group(ui, "Frequency Display", |ui| {
+                    let res: Vec<String> = settings::SPEC_RESOLUTIONS.iter().map(u32::to_string).collect();
+                    pref_choice(
+                        ui,
+                        "Spectral Resolution:",
+                        "spec_resolution",
+                        &self.settings.spec_resolution.to_string(),
+                        res.iter().map(String::as_str),
+                        action,
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Decibel Range:");
+                        let mut v = self.settings.spec_db_range;
+                        if ui.add(egui::DragValue::new(&mut v).range(settings::MIN_SPEC_DB_RANGE..=settings::MAX_SPEC_DB_RANGE)).changed() {
+                            *action = Some(PrefAction::Set("spec_db_range", v.to_string()));
+                        }
+                        ui.label("dB");
+                    });
+                    pref_check(
+                        ui,
+                        "Play only selected frequencies when a spectral frequency selection exists",
+                        "spec_play_selected_freqs",
+                        self.settings.spec_play_selected_freqs,
+                        action,
+                    );
+                });
+            }
+            PrefPage::TimeDisplay => {
+                pref_choice(ui, "Time Format:", "time_display", self.settings.time_display.name(), TimeFormat::ALL.iter().map(|c| c.name()), action);
+                ui.horizontal(|ui| {
+                    ui.label("Custom Frame Rate:");
+                    let mut fps = self.settings.custom_fps;
+                    if ui.add(egui::DragValue::new(&mut fps).range(1..=1000)).changed() {
+                        *action = Some(PrefAction::Set("custom_fps", fps.to_string()));
+                    }
+                    ui.label("frames/second");
+                });
+            }
+            PrefPage::Video => not_yet(ui, "video"),
+            PrefPage::Loudness => {
+                pref_number(
+                    ui,
+                    "Default loudness target",
+                    "loudness_target_lufs",
+                    self.settings.loudness_target_lufs,
+                    settings::MIN_LOUDNESS_TARGET_LUFS..=settings::MAX_LOUDNESS_TARGET_LUFS,
+                    "LUFS",
+                    action,
+                );
+                pref_number(
+                    ui,
+                    "Default true-peak ceiling",
+                    "true_peak_ceiling_dbtp",
+                    self.settings.true_peak_ceiling_dbtp,
+                    settings::MIN_TRUE_PEAK_DBTP..=settings::MAX_TRUE_PEAK_DBTP,
+                    "dBTP",
+                    action,
+                );
+            }
         }
     }
 
@@ -11497,8 +11843,25 @@ impl WaveApp {
         if ui.button(menus::bar::EDIT_SHORTCUTS.label()).clicked() {
             self.shortcut_dialog = Some(ShortcutDialog::default());
         }
-        if ui.add(egui::Button::new(menus::bar::PREFERENCES.label()).shortcut_text(if mac { "⌘," } else { "Ctrl+," })).clicked() {
-            self.open_preferences();
+        // Edit › Preferences: a submenu of the pages, as in Audition; each opens the dialog there.
+        let mut chosen = None;
+        ui.menu_button(menus::bar::PREFERENCES.label().trim_end_matches('…'), |ui| {
+            for (i, p) in PrefPage::MENU.into_iter().enumerate() {
+                let mut item = egui::Button::new(format!("{}…", p.title()));
+                if p == PrefPage::General {
+                    item = item.shortcut_text(if mac { "⌘," } else { "Ctrl+," });
+                }
+                if ui.add(item).clicked() {
+                    chosen = Some(p);
+                    ui.close();
+                }
+                if i == 0 {
+                    ui.separator();
+                }
+            }
+        });
+        if let Some(p) = chosen {
+            self.open_preferences_at(p);
         }
     }
 
@@ -13106,8 +13469,12 @@ impl WaveApp {
             if !input.is_empty() {
                 match wheel::action(zone, input.mods, input.notches, input.sideways, self.settings.zoom_factor) {
                     wheel::WheelAction::ZoomTime(f) => {
-                        let at = if zone == wheel::WheelZone::Navigator { width * 0.5 } else { x.clamp(0.0, width) };
-                        self.view.zoom_at(f, at, width, frames);
+                        // Preferences > General > Mouse Wheel Zoom: at the pointer or at the playhead;
+                        // Ctrl over the time ruler zooms at the other one, as in Audition.
+                        let playhead = if self.player.is_playing() { self.player.position() as f64 } else { self.selection.start() as f64 };
+                        let swap = input.mods.ctrl && zone == wheel::WheelZone::TimeRuler;
+                        let at = if self.settings.wheel_zoom_playhead != swap { self.view.x_of(playhead) } else { x };
+                        self.view.zoom_at(f, at.clamp(0.0, width), width, frames);
                     }
                     wheel::WheelAction::ScrollTime(share) => {
                         if self.transport.mode != Mode::Stopped {
@@ -13439,7 +13806,16 @@ impl WaveApp {
         }
         // Right-click: with the menu setting off, the nearest edge moves to the click (the Select
         // tool, off the ruler); with it on, the context menu opens.
+        // With it off, Ctrl+right-click still opens the menu (Audition's "hold Ctrl for context menu").
+        let ctrl = ui.input(|i| i.modifiers.command);
+        if response.secondary_clicked() && ctrl && !self.settings.right_click_menu {
+            self.ctrl_context_menu = true;
+        }
+        if self.ctrl_context_menu && !response.secondary_clicked() && !egui::Popup::is_any_open(ui.ctx()) {
+            self.ctrl_context_menu = false;
+        }
         if self.tool.selects_time()
+            && !ctrl
             && response.secondary_clicked()
             && let Some(pos) = response.interact_pointer_pos()
             && !ruler_rect.contains(pos)
@@ -13448,7 +13824,7 @@ impl WaveApp {
         }
         // With the menu setting on, a right-click opens the editor's menu, or the ruler's over the
         // ruler (A351). The menus are data in `menus.rs`.
-        if self.settings.right_click_menu && self.doc.is_some() {
+        if (self.settings.right_click_menu || self.ctrl_context_menu) && self.doc.is_some() {
             if response.secondary_clicked() {
                 let in_ruler = response.interact_pointer_pos().is_some_and(|p| ruler_rect.contains(p));
                 self.menu_area = if in_ruler { Menu::Ruler } else { Menu::Editor };
@@ -14766,6 +15142,16 @@ fn pref_number(
             *action = Some(PrefAction::Set(key, v.to_string()));
         }
         ui.label(label);
+    });
+}
+
+/// A framed group with a title, as Audition's preference pages use.
+fn pref_group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(theme::metrics().space_s);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new(title).strong());
+        add(ui);
     });
 }
 

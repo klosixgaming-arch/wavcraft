@@ -486,6 +486,18 @@ fn the_monitor_preference_round_trips_and_defaults_off() {
 }
 
 #[test]
+fn wheel_zoom_setting_round_trips_and_defaults_to_the_pointer() {
+    assert!(!Settings::default().wheel_zoom_playhead);
+    let at_playhead = Settings { wheel_zoom_playhead: true, ..Settings::default() };
+    assert!(at_playhead.to_text().contains("wheel_zoom = playhead"));
+    assert!(Settings::parse(&at_playhead.to_text()).wheel_zoom_playhead);
+    assert!(!Settings::default().to_text().contains("wheel_zoom"));
+    let mut s = Settings::default();
+    assert!(s.set("wheel_zoom", "playhead").is_ok() && s.wheel_zoom_playhead);
+    assert!(s.set("wheel_zoom", "pointer").is_ok() && !s.wheel_zoom_playhead);
+}
+
+#[test]
 fn right_click_setting_round_trips_and_defaults_to_the_menu() {
     // As in Audition, a right-click opens the context menu unless the file says `extend`.
     assert!(Settings::default().right_click_menu);
