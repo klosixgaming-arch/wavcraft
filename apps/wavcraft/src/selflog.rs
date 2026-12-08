@@ -59,7 +59,7 @@ pub fn install() -> Option<PathBuf> {
     };
     static LOGGER: OnceLock<FileLog> = OnceLock::new();
     let inner = LOGGER.get_or_init(|| FileLog { filter, out: Mutex::new(Out { file: BufWriter::new(file), len: 0, capped: false }) });
-    if !craft_log::install_wrapped(&APP, inner, max) {
+    if !craft_log::install_wrapped_with_commit(&APP, crate::cli::COMMIT, inner, max) {
         return None;
     }
     craft_log::set_log_path(Some(path.clone()));

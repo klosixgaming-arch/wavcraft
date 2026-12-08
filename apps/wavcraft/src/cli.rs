@@ -1,16 +1,27 @@
-//! The command line: `wavcraft [--session-dir DIR] [--reset-preferences] [FILE]` opens the window, and the
-//! subcommands `run`, `convert`, `inspect` and `mcp` work without one. A pure parser: it opens no file and prints nothing.
+//! The command line: `wavcraft [--session-dir DIR] [--reset-preferences] [FILE]` opens the window, `--version`
+//! prints the build version and commit, and the subcommands `run`, `convert`, `inspect` and `mcp` work without one.
+//! A pure parser: it opens no file and prints nothing.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::Args;
 
+/// Seven-character short git commit hash from build time, or `"unknown"` when `.git` is absent.
+pub const COMMIT: &str = env!("WAVCRAFT_COMMIT");
+
+/// Formatted version line printed by `--version` / `-V` and suitable for `Help > About`.
+pub fn version_line() -> String {
+    format!("wavcraft {} ({COMMIT})", env!("CARGO_PKG_VERSION"))
+}
+
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     /// No subcommand: the window, with today's arguments.
     Window(Args),
+    /// `--version` or `-V`.
+    Version,
     /// `run <script> [FILE] [-o OUT]`.
     Run { script: PathBuf, file: Option<PathBuf>, out: Option<PathBuf>, session_dir: Option<PathBuf> },
     /// `convert <in> <out>`.
@@ -21,7 +32,8 @@ pub enum Command {
     Mcp { attach: bool },
 }
 
-const WINDOW_USAGE: &str = "usage: wavcraft [--session-dir DIR] [--reset-preferences] [FILE]";
+const WINDOW_USAGE: &str = "usage: wavcraft [--version] [--session-dir DIR] [--reset-preferences] [FILE]";
+const VERSION_USAGE: &str = "usage: wavcraft --version";
 const RUN_USAGE: &str = "usage: wavcraft run <script> [FILE] [-o OUT]";
 const CONVERT_USAGE: &str = "usage: wavcraft convert <in> <out>";
 const INSPECT_USAGE: &str = "usage: wavcraft inspect <file>";
@@ -62,11 +74,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         return window(&args);
     };
     match first.to_str() {
+        Some("--version" | "-V") => version(rest),
         Some("run") => run(rest, session_dir),
         Some("convert") => convert(rest, session_dir),
         Some("inspect") => inspect(rest, session_dir),
         Some("mcp") => mcp(rest),
         _ => window(&args),
+    }
+}
+
+fn version(rest: &[OsString]) -> Result<Command, String> {
+    match rest.first() {
+        Some(extra) => Err(format!("unexpected argument '{}'\n{VERSION_USAGE}", extra.to_string_lossy())),
+        None => Ok(Command::Version),
     }
 }
 
@@ -260,5 +280,15 @@ mod tests {
         assert!(err(&["mcp", "--nope"]).contains("--nope"));
         assert!(err(&["mcp", "--nope"]).contains("usage: wavcraft mcp [--attach]"));
         assert!(err(&["mcp", "x.wav"]).contains("unexpected argument"));
+    }
+
+    #[test]
+    fn version_flag_parses_and_rejects_extra_args() {
+        assert_eq!(parse(argv(&["--version"])), Ok(Command::Version));
+        assert_eq!(parse(argv(&["-V"])), Ok(Command::Version));
+        assert!(err(&["--version", "extra"]).contains("unexpected argument"));
+        let line = version_line();
+        assert!(line.starts_with(&format!("wavcraft {} (", env!("CARGO_PKG_VERSION"))), "{line}");
+        assert!(COMMIT == "unknown" || (COMMIT.len() == 7 && COMMIT.bytes().all(|b| b.is_ascii_hexdigit())));
     }
 }

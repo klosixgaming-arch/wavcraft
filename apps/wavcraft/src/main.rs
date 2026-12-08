@@ -76,6 +76,14 @@ fn main() -> eframe::Result {
         Ok(command) => command,
         Err(reason) => exit_error(reason),
     };
+    if let cli::Command::Version = &command {
+        use std::io::Write;
+        let line = cli::version_line();
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+        std::process::exit(0);
+    }
     if let cli::Command::Convert { input, output, session_dir } = &command {
         match convert(input, output, session_dir.clone().unwrap_or_else(conversion_sessions_dir)) {
             Ok(()) => std::process::exit(0),

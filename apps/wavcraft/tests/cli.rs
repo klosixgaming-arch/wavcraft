@@ -368,3 +368,27 @@ fn a_bad_line_writes_nothing() {
     assert!(std::fs::read_dir(&sessions).unwrap().next().is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn version_prints_version_and_commit_and_creates_no_session() {
+    let dir = scratch("version");
+    let sessions = dir.join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    for flag in ["--version", "-V"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_wavcraft"))
+            .arg(flag)
+            .env("WAVCRAFT_SESSION_DIR", &sessions)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .expect("run wavcraft --version");
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let text = String::from_utf8_lossy(&out.stdout);
+        let trimmed = text.trim();
+        assert!(trimmed.starts_with("wavcraft "), "unexpected version output: {text:?}");
+        assert!(trimmed.ends_with(')'), "missing commit parens in: {text:?}");
+    }
+    assert!(std::fs::read_dir(&sessions).unwrap().next().is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}

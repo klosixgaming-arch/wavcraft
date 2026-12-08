@@ -72,8 +72,13 @@ impl App {
     /// `filmcraft 0.7.0 (commit a8657630, built 2026-10-13, release, linux x86_64)`, with
     /// `a8657630+modified?` for a build from uncommitted work ([`BUILD_TREE`]).
     pub fn build_line(&self) -> String {
+        self.build_line_with_commit(BUILD_COMMIT)
+    }
+
+    /// Format the startup build line using an explicit commit identifier (such as `WAVCRAFT_COMMIT`).
+    pub fn build_line_with_commit(&self, commit: &str) -> String {
         format!(
-            "{} {} (commit {BUILD_COMMIT}{BUILD_TREE}, built {BUILD_DATE}, {BUILD_PROFILE}, {} {})",
+            "{} {} (commit {commit}{BUILD_TREE}, built {BUILD_DATE}, {BUILD_PROFILE}, {} {})",
             self.name,
             self.version,
             std::env::consts::OS,
@@ -106,13 +111,18 @@ static WRAPPED: OnceLock<wrap::Wrapped> = OnceLock::new();
 /// [`wrap::Wrapped`], with `max` as the global level ceiling, and log the build line as the first
 /// record. `false` when another logger was installed first (nothing changes then).
 pub fn install_wrapped(app: &App, inner: &'static dyn log::Log, max: log::LevelFilter) -> bool {
+    install_wrapped_with_commit(app, BUILD_COMMIT, inner, max)
+}
+
+/// Like [`install_wrapped`], recording `commit` in the startup header line.
+pub fn install_wrapped_with_commit(app: &App, commit: &str, inner: &'static dyn log::Log, max: log::LevelFilter) -> bool {
     let wrapped = WRAPPED.get_or_init(|| wrap::Wrapped::new(inner));
     if log::set_logger(wrapped).is_err() {
         return false;
     }
     log::set_max_level(max);
     let (spec, source) = app.filter_spec();
-    log::info!(target: app.name, "{}", app.build_line());
+    log::info!(target: app.name, "{}", app.build_line_with_commit(commit));
     log::info!(target: app.name, "log filter \"{spec}\" from {}", source.name());
     stall::start(app.name);
     true
@@ -131,5 +141,7 @@ mod tests {
         assert!(line.contains(&format!("built {BUILD_DATE}, {BUILD_PROFILE}, ")), "{line}");
         assert!(BUILD_COMMIT == "unknown" || (BUILD_COMMIT.len() == 8 && BUILD_COMMIT.bytes().all(|b| b.is_ascii_hexdigit())));
         assert_eq!(BUILD_DATE.len(), 10);
+        let custom = app.build_line_with_commit("1234567");
+        assert!(custom.starts_with("testapp 1.2.3 (commit 1234567"), "{custom}");
     }
 }
