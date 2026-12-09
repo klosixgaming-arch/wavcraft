@@ -16,23 +16,26 @@ use crate::doc::DocState;
 use crate::doc::edit::{self, ChannelMask, Crossfades, Edit, EditError};
 
 mod amplify;
+pub mod analog_delay;
 #[cfg(test)]
 mod card129_tests;
 mod channel_mixer;
 mod compare;
 mod deesser;
 mod dehummer;
-mod delay;
+pub mod delay;
 mod dereverb;
 mod dsp_run;
 pub mod dynamics;
 pub mod dynamics_graph;
+pub mod echo;
 mod eq;
 pub mod factory_presets;
 pub mod fade;
 mod fft_filter;
 mod gain;
 mod graphic_eq;
+pub mod modulation;
 mod noise_reduction;
 mod normalize;
 pub mod oneshot;
@@ -43,7 +46,7 @@ mod plate;
 pub mod preview;
 mod reverb;
 mod reverse;
-mod speech_leveler;
+pub mod speech_leveler;
 mod time_shift;
 pub use channel_mixer::ChannelMixer;
 pub use compare::{AbCompare, Side};
@@ -56,8 +59,8 @@ pub use dehummer::DeHummer;
 pub use delay::Delay;
 pub use dereverb::DeReverb;
 pub use eq::{
-    DcOffset, HighPass, LowPass, Notch, PEQ_PASS_SLOPES, ParametricEq, parametric_coeffs, parametric_eq_factory_presets, parametric_eq_response_db,
-    peq,
+    DcOffset, HighPass, LowPass, Notch, PEQ_PASS_SLOPES, ParametricEq, notch, notch_coeffs, notch_response_db, parametric_coeffs,
+    parametric_eq_factory_presets, parametric_eq_response_db, peq,
 };
 pub use fade::{FadeIn, FadeOut};
 pub use fft_filter::FftFilter;
@@ -385,6 +388,11 @@ pub static REGISTRY: &[&dyn Effect] = &[
     &TimeShift,
     &Normalize,
     &Amplify,
+    &echo::Echo,
+    &analog_delay::AnalogDelay,
+    &modulation::Chorus,
+    &modulation::Flanger,
+    &modulation::Phaser,
 ];
 
 /// Every registered effect.

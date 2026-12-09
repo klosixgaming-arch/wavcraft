@@ -462,10 +462,10 @@ pub const EFFECT_GROUPS: &[(&str, &[&str])] = &[
             "effect.speech_leveler",
         ],
     ),
-    ("Delay and Echo", &["effect.delay"]),
+    ("Delay and Echo", &["effect.analog_delay", "effect.delay", "effect.echo"]),
     ("Diagnostics", &[]),
     ("Filter and EQ", &["effect.fft_filter", "effect.graphic_eq", "effect.high_pass", "effect.low_pass", "effect.notch", "effect.parametric_eq"]),
-    ("Modulation", &[]),
+    ("Modulation", &["effect.chorus", "effect.flanger", "effect.phaser"]),
     (
         "Noise Reduction / Restoration",
         &["effect.noise_reduction", "effect.dc_offset", "effect.phase_correction", "effect.dehummer", "effect.dereverb"],

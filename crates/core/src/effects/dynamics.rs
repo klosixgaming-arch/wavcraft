@@ -22,6 +22,14 @@
 //! as the attack.
 //!
 //! The same processor also serves the Effects Rack, through `Effect::stream`.
+//!
+//! Audition's sections: the settings after the first eleven switch the Expander (`gate_db` and
+//! `expand_ratio`), the Compressor (`comp_db`, `comp_ratio`, the knee, the attack and release and
+//! the makeup) and the Limiter (`limit_db`) on and off, as Audition's section boxes do, and add
+//! the AutoGate (a gate that closes 96 dB below its threshold, opening at its attack time,
+//! closing at its release time after holding open for its hold time) and the Limiter's own
+//! release. The limiter reads a second detector with the same attack and that release. All four
+//! sections are off by default, as in Audition, which leaves the audio as it is.
 
 use std::io;
 
@@ -38,17 +46,33 @@ const RELEASE: usize = 7;
 const LOOKAHEAD: usize = 8;
 const MAKEUP: usize = 9;
 const LINK: usize = 10;
+pub const GATE_ON: usize = 11;
+pub const AUTOGATE_DB: usize = 12;
+pub const GATE_ATTACK: usize = 13;
+pub const GATE_RELEASE: usize = 14;
+pub const GATE_HOLD: usize = 15;
+pub const COMP_ON: usize = 16;
+pub const EXPAND_ON: usize = 17;
+pub const LIMIT_ON: usize = 18;
+pub const LIMIT_RELEASE: usize = 19;
+
+/// How far a closed AutoGate turns the audio down, dB.
+const GATE_CLOSED_DB: f64 = -96.0;
 
 /// The level floor, in dB, for silence.
 const FLOOR_DB: f64 = -140.0;
 
 pub struct Dynamics;
 
+fn on(p: &[f64], i: usize) -> bool {
+    p.get(i).copied().unwrap_or(1.0) >= 0.5
+}
+
 /// The curve before the makeup and the limiter.
 fn curve_core(p: &[f64], x: f64) -> f64 {
-    if x < p[GATE] {
+    if on(p, EXPAND_ON) && x < p[GATE] {
         p[GATE] + (x - p[GATE]) * p[EXPAND]
-    } else if p[RATIO] > 1.0 {
+    } else if on(p, COMP_ON) && p[RATIO] > 1.0 {
         let (t, r, w) = (p[COMP], p[RATIO], p[KNEE]);
         let d = x - t;
         if 2.0 * d < -w {
@@ -70,7 +94,9 @@ fn curve_core(p: &[f64], x: f64) -> f64 {
 /// [`Effect::parameters`]), makeup included. The limiter comes last, so the output never
 /// exceeds `limit_db` whatever the makeup. A later curve editor draws this.
 pub fn static_curve(params: &[f64], in_db: f64) -> f64 {
-    (curve_core(params, in_db) + params[MAKEUP]).min(params[LIMIT])
+    let makeup = if on(params, COMP_ON) { params[MAKEUP] } else { 0.0 };
+    let out = curve_core(params, in_db) + makeup;
+    if on(params, LIMIT_ON) { out.min(params[LIMIT]) } else { out }
 }
 
 impl Effect for Dynamics {
@@ -82,17 +108,26 @@ impl Effect for Dynamics {
     }
     fn parameters(&self) -> &'static [ParamDesc] {
         const P: &[ParamDesc] = &[
-            ParamDesc::db("gate_db", "Gate threshold", -80.0, 0.0, -60.0),
-            ParamDesc::number("expand_ratio", "Expander ratio", 1.0, 20.0, 2.0, ""),
+            ParamDesc::db("gate_db", "Expander threshold", -80.0, 0.0, -20.0),
+            ParamDesc::number("expand_ratio", "Expander ratio", 1.0, 20.0, 1.0, ""),
             ParamDesc::db("comp_db", "Compressor threshold", -60.0, 0.0, -20.0),
-            ParamDesc::number("comp_ratio", "Compressor ratio", 1.0, 20.0, 3.0, ""),
-            ParamDesc::db("knee_db", "Knee", 0.0, 12.0, 6.0),
-            ParamDesc::db("limit_db", "Limiter ceiling", -24.0, 0.0, -1.0),
-            ParamDesc::time("attack_ms", "Attack", 0.1, 200.0, 5.0, "ms"),
-            ParamDesc::time("release_ms", "Release", 5.0, 2000.0, 100.0, "ms"),
+            ParamDesc::number("comp_ratio", "Compressor ratio", 1.0, 20.0, 1.0, ""),
+            ParamDesc::db("knee_db", "Knee", 0.0, 12.0, 0.0),
+            ParamDesc::db("limit_db", "Limiter threshold", -60.0, 0.0, -1.0),
+            ParamDesc::time("attack_ms", "Compressor attack", 0.1, 200.0, 1.0, "ms"),
+            ParamDesc::time("release_ms", "Compressor release", 5.0, 2000.0, 50.0, "ms"),
             ParamDesc::time("lookahead_ms", "Lookahead", 0.0, 10.0, 0.0, "ms"),
             ParamDesc::db("makeup_db", "Makeup gain", -12.0, 24.0, 0.0),
             ParamDesc::choice("link", "Channels", &["linked", "per channel"], 0),
+            ParamDesc::choice("gate_on", "AutoGate", &["off", "on"], 0),
+            ParamDesc::db("autogate_db", "AutoGate threshold", -80.0, 0.0, -20.0),
+            ParamDesc::time("gate_attack_ms", "AutoGate attack", 0.1, 200.0, 1.0, "ms"),
+            ParamDesc::time("gate_release_ms", "AutoGate release", 1.0, 2000.0, 100.0, "ms"),
+            ParamDesc::time("gate_hold_ms", "AutoGate hold", 0.1, 1000.0, 1.0, "ms"),
+            ParamDesc::choice("comp_on", "Compressor", &["off", "on"], 0),
+            ParamDesc::choice("expand_on", "Expander", &["off", "on"], 0),
+            ParamDesc::choice("limit_on", "Limiter", &["off", "on"], 0),
+            ParamDesc::time("limit_release_ms", "Limiter release", 5.0, 2000.0, 50.0, "ms"),
         ];
         P
     }
@@ -129,12 +164,26 @@ impl Detector {
     }
 }
 
+/// The AutoGate's state for one detector: its gain in dB and the hold left, in frames.
+#[derive(Clone, Copy, Default)]
+struct Gate {
+    gain_db: f64,
+    hold_left: usize,
+}
+
 struct DynamicsRun {
     p: Vec<f64>,
     attack: f64,
     release: f64,
+    limit_release: f64,
+    gate_attack: f64,
+    gate_release: f64,
+    gate_hold: usize,
     linked: bool,
     det: Vec<Detector>,
+    /// The limiter's detectors (same attack, the limiter's release).
+    lim: Vec<Detector>,
+    gates: Vec<Gate>,
     /// Per channel, the last `lookahead` input frames (empty when there is no lookahead).
     ring: Vec<Vec<f32>>,
     pos: usize,
@@ -158,12 +207,21 @@ impl DynamicsRun {
         let n = channels;
         let delay = (p[LOOKAHEAD] * rate / 1000.0).round() as usize;
         let linked = p[LINK] == 0.0;
+        let get = |i: usize, d: f64| p.get(i).copied().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(d);
+        let coef = |ms: f64| (-1.0 / (ms * rate / 1000.0)).exp();
+        let dets = if linked { 1 } else { n };
         DynamicsRun {
             p: p.to_vec(),
-            attack: (-1.0 / (p[ATTACK] * rate / 1000.0)).exp(),
-            release: (-1.0 / (p[RELEASE] * rate / 1000.0)).exp(),
+            attack: coef(p[ATTACK]),
+            release: coef(p[RELEASE]),
+            limit_release: coef(get(LIMIT_RELEASE, p[RELEASE])),
+            gate_attack: 1.0 - coef(get(GATE_ATTACK, 1.0)),
+            gate_release: 1.0 - coef(get(GATE_RELEASE, 100.0)),
+            gate_hold: (get(GATE_HOLD, 1.0) * rate / 1000.0).round() as usize,
             linked,
-            det: vec![Detector::default(); if linked { 1 } else { n }],
+            det: vec![Detector::default(); dets],
+            lim: vec![Detector::default(); dets],
+            gates: vec![Gate::default(); dets],
             ring: vec![vec![0.0; delay]; n],
             pos: 0,
             gains: vec![0.0; n],
@@ -173,10 +231,32 @@ impl DynamicsRun {
 
     /// The gain in dB for a detector level, with the ceiling for `delayed_peak` when there is a
     /// lookahead.
-    fn gain_db(&self, level: f64, delayed_peak: Option<f32>) -> f64 {
-        let mut g = static_curve(&self.p, level) - level;
-        if let Some(d) = delayed_peak.filter(|d| *d > 0.0) {
-            g = g.min(self.p[LIMIT] - level_db(d));
+    /// `x_db` is the detectors' input for detector `k`.
+    fn gain_db(&mut self, k: usize, x_db: f64, delayed_peak: Option<f32>) -> f64 {
+        let level = self.det[k].follow(x_db, self.attack, self.release);
+        let makeup = if on(&self.p, COMP_ON) { self.p[MAKEUP] } else { 0.0 };
+        let mut g = curve_core(&self.p, level) + makeup - level;
+        if on(&self.p, LIMIT_ON) {
+            let lim = self.lim[k].follow(x_db, self.attack, self.limit_release);
+            g = g.min(self.p[LIMIT] - lim);
+            if let Some(d) = delayed_peak.filter(|d| *d > 0.0) {
+                g = g.min(self.p[LIMIT] - level_db(d));
+            }
+        }
+        if on(&self.p, GATE_ON) {
+            let gate = &mut self.gates[k];
+            let open = if level >= self.p[AUTOGATE_DB] {
+                gate.hold_left = self.gate_hold;
+                true
+            } else if gate.hold_left > 0 {
+                gate.hold_left -= 1;
+                true
+            } else {
+                false
+            };
+            let (want, coef) = if open { (0.0, self.gate_attack) } else { (GATE_CLOSED_DB, self.gate_release) };
+            gate.gain_db += coef * (want - gate.gain_db);
+            g += gate.gain_db;
         }
         g
     }
@@ -197,15 +277,13 @@ impl Run for DynamicsRun {
             }
             if self.linked {
                 let loudest = input.iter().map(|ch| if ch[f].is_finite() { ch[f].abs() } else { 1.0 }).fold(0.0f32, f32::max);
-                let level = self.det[0].follow(level_db(loudest), self.attack, self.release);
                 let ceiling = (delay > 0).then(|| self.heard.iter().fold(0.0f32, |m, v| m.max(if v.is_finite() { v.abs() } else { 1.0 })));
-                let g = self.gain_db(level, ceiling);
+                let g = self.gain_db(0, level_db(loudest), ceiling);
                 self.gains.iter_mut().for_each(|x| *x = g);
             } else {
                 for (c, ch) in input.iter().enumerate() {
-                    let level = self.det[c].follow(level_db(ch[f]), self.attack, self.release);
                     let ceiling = (delay > 0).then(|| if self.heard[c].is_finite() { self.heard[c].abs() } else { 1.0 });
-                    self.gains[c] = self.gain_db(level, ceiling);
+                    self.gains[c] = self.gain_db(c, level_db(ch[f]), ceiling);
                 }
             }
             for c in 0..n {
@@ -240,6 +318,8 @@ impl EffectStream for DynamicsRun {
 
     fn reset(&mut self) {
         self.det.iter_mut().for_each(|d| *d = Detector::default());
+        self.lim.iter_mut().for_each(|d| *d = Detector::default());
+        self.gates.iter_mut().for_each(|g| *g = Gate::default());
         self.ring.iter_mut().for_each(|r| r.fill(0.0));
         self.pos = 0;
         self.gains.fill(0.0);

@@ -18,7 +18,7 @@ const CASES: [(&str, &str); 4] = [
     ("parametric_eq", "low_gain_db=6 mid1_gain_db=-9 mid2_gain_db=5 high_gain_db=-4"),
     ("high_pass", "cutoff=200 slope=24"),
     ("low_pass", "cutoff=4000 slope=24"),
-    ("notch", "freq=200 q=1 depth_db=30"),
+    ("notch", "freq1=200 gain1=-30"),
 ];
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -174,7 +174,11 @@ fn burst() -> Vec<f32> {
 #[test]
 fn f1_rack_dynamics_matches_offline_apply() {
     let input = vec![burst()];
-    for args in ["lookahead_ms=0", "lookahead_ms=3 attack_ms=2 release_ms=30 makeup_db=3"] {
+    // The expander, compressor and limiter on (Audition's sections are off by default).
+    const ON: &str =
+        "comp_on=on expand_on=on limit_on=on gate_db=-60 expand_ratio=2 comp_ratio=3 knee_db=6 attack_ms=5 release_ms=100 limit_release_ms=100";
+    for extra in ["lookahead_ms=0", "lookahead_ms=3 attack_ms=2 release_ms=30 makeup_db=3"] {
+        let args = &format!("{ON} {extra}");
         let want = offline("dynamics", args, &input);
         for block in [64, 1024] {
             let got = through_rack("dynamics", args, &input, block);
@@ -225,15 +229,16 @@ fn f1_open_stream_refuses_effects_that_cannot_stream() {
     assert!(RackProcessor::new(&rack_for("normalize", ""), 1, RATE).is_err());
 }
 
-/// Settings that make each slot effect change the audio. Four of them pass audio through at
-/// their defaults (Gain, Parametric EQ, Amplify and Channel Mixer), so they get a setting that
-/// changes it. Channel Mixer needs two channels: with one it passes audio through by design.
+/// Settings that make each slot effect change the audio. Five of them pass audio through at
+/// their defaults (Gain, Parametric EQ, Amplify, Channel Mixer and Dynamics, whose sections are
+/// all off), so they get a setting that changes it. Channel Mixer needs two channels: with one it passes audio through by design.
 fn slot_args(id: &str) -> &'static str {
     match id {
         "gain" => "gain_db=-6",
         "parametric_eq" => "mid1_gain_db=6",
         "amplify" => "left_db=3",
         "channel_mixer" => "l_from_r=50",
+        "dynamics" => "comp_on=on comp_ratio=3",
         _ => "",
     }
 }
@@ -241,7 +246,7 @@ fn slot_args(id: &str) -> &'static str {
 #[test]
 fn f1_every_slot_menu_effect_changes_audio_like_offline() {
     let list: Vec<_> = effects::listed(false).map(|(_, e)| e).filter(|e| effects::can_stream(*e)).collect();
-    assert_eq!(list.len(), 10);
+    assert!(list.len() >= 10, "{}", list.len());
     let mono = vec![pink(48_000, 1)];
     let stereo = vec![pink(48_000, 1), pink(48_000, 2)];
     for e in list {

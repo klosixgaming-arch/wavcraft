@@ -1,5 +1,6 @@
 //! The bodies of the effect dialogs, each laid out after the matching Audition 2025 dialog
-//! (recorded 2026-12-09): Amplify, Channel Mixer, DeEsser, Graphic Equalizer, Pitch Shifter and
+//! (recorded 2026-12-09): Amplify, Analog Delay, Channel Mixer, Chorus, DeEsser, Delay, Dynamics, Echo, Graphic Equalizer,
+//! Flanger, Notch Filter, Phaser, Pitch Shifter, Speech Volume Leveler and
 //! Normalize, plus an Audition-styled body for every other effect (dim right-aligned labels,
 //! tick-labelled sliders, blue values). The frame around them is [`crate::effect_frame`].
 //!
@@ -8,7 +9,7 @@
 //! what does not apply.
 
 use egui::{Align2, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use wavcraft_core::effects::{CENTRES_10, CENTRES_20, CENTRES_30, GEQ_MASTER, GEQ_RANGE, ParamDesc, ParamKind};
+use wavcraft_core::effects::{CENTRES_10, CENTRES_20, CENTRES_30, GEQ_MASTER, GEQ_RANGE, ParamDesc, ParamKind, notch, notch_response_db};
 
 use crate::effect_frame::{SLIDER_W, band_slider, freq_grid, group, hz_x, row_label, slider_row, tick_slider, tick_text, value_field, x_hz};
 use crate::theme;
@@ -35,6 +36,15 @@ pub fn body(ui: &mut Ui, effect_id: &str, descs: &[ParamDesc], values: &mut [f64
         "deesser" => deesser(ui, values),
         "graphic_eq" => graphic_eq(ui, values),
         "pitch_shift" => pitch_shift(ui, values),
+        "notch" => notch_filter(ui, values),
+        "delay" => delay(ui, values),
+        "speech_leveler" => speech_leveler(ui, values),
+        "dynamics" => dynamics(ui, values),
+        "echo" => echo(ui, values),
+        "analog_delay" => analog_delay(ui, values),
+        "chorus" => chorus(ui, values),
+        "flanger" => flanger(ui, values),
+        "phaser" => phaser(ui, values),
         _ => generic(ui, descs, values),
     }
 }
@@ -285,6 +295,409 @@ fn pitch_shift(ui: &mut Ui, v: &mut [f64]) {
         .response
         .on_disabled_hover_text("WavCraft's Pitch Shifter sets its own precision and splicing");
     });
+}
+
+/// A checkbox over a 0/1 setting; returns whether it changed.
+fn toggle(ui: &mut Ui, v: &mut f64, label: &str) -> bool {
+    let mut on = *v >= 0.5;
+    let changed = ui.checkbox(&mut on, label).changed();
+    if changed {
+        *v = if on { 1.0 } else { 0.0 };
+    }
+    changed
+}
+
+/// A menu over a choice setting.
+fn choice_menu(ui: &mut Ui, id: &str, v: &mut f64, choices: &[&str]) {
+    let shown = choices.get(*v as usize).copied().unwrap_or("");
+    egui::ComboBox::from_id_salt(id).selected_text(shown).show_ui(ui, |ui| {
+        for (n, name) in choices.iter().enumerate() {
+            ui.selectable_value(v, n as f64, *name);
+        }
+    });
+}
+
+/// A response graph: the frequency grid, a dB scale from `top` to `bottom` and the curve
+/// `db_at(hz)`.
+fn response_graph(ui: &mut Ui, top: f64, bottom: f64, step: f64, db_at: impl Fn(f64) -> f64) -> (Rect, egui::Response) {
+    let pal = theme::pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(480.0), GRAPH_H), Sense::click_and_drag());
+    let plot = Rect::from_min_max(rect.min + vec2(4.0, 4.0), rect.max - vec2(34.0, 18.0));
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(plot, 0.0, pal.black);
+    freq_grid(&painter, plot);
+    let y_at = |db: f64| plot.top() + plot.height() * ((top - db) / (top - bottom)).clamp(0.0, 1.0) as f32;
+    let mut db = top;
+    while db >= bottom - 1e-9 {
+        let y = y_at(db);
+        painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(1.0, pal.grid));
+        painter.text(pos2(plot.right() + 4.0, y), Align2::LEFT_CENTER, tick_text(db), FontId::proportional(9.0), pal.text_dim);
+        db -= step;
+    }
+    let points: Vec<_> = (0..=plot.width() as usize)
+        .map(|k| {
+            let x = plot.left() + k as f32;
+            pos2(x, y_at(db_at(x_hz(x, plot))))
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.5, pal.ok)));
+    (plot, resp)
+}
+
+/// Notch Filter: the response graph, then six rows (enabled, Frequency and Gain), Notch Width,
+/// Ultra Quiet and Fix Gain to.
+fn notch_filter(ui: &mut Ui, v: &mut [f64]) {
+    let shown = v.to_vec();
+    response_graph(ui, 30.0, -100.0, 10.0, |hz| notch_response_db(&shown, hz, 48_000.0));
+    ui.add_space(6.0);
+    let fixed = v[notch::FIX_GAIN] >= 0.5;
+    group(ui, "", |ui| {
+        for n in 0..notch::COUNT {
+            let at = n * notch::STRIDE;
+            ui.horizontal(|ui| {
+                toggle(ui, &mut v[at + 2], "");
+                ui.add_enabled_ui(v[at + 2] >= 0.5, |ui| {
+                    row_label(ui, "Frequency:", 64.0);
+                    tick_slider(ui, &mut v[at], 20.0..=20_000.0, &[100.0, 1000.0, 10_000.0], SLIDER_W, true);
+                    value_field(ui, &mut v[at], 20.0..=20_000.0, "Hz", 1);
+                    ui.add_enabled_ui(!fixed, |ui| {
+                        row_label(ui, "Gain:", 36.0);
+                        tick_slider(ui, &mut v[at + 1], -96.0..=48.0, &[-80.0, -40.0, 0.0, 40.0], 110.0, false);
+                        value_field(ui, &mut v[at + 1], -96.0..=48.0, "dB", 1);
+                    });
+                });
+            });
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Notch Width:");
+        choice_menu(ui, "notch_width", &mut v[notch::WIDTH], &["Narrow", "Very Narrow", "Super Narrow"]);
+        ui.add_space(12.0);
+        toggle(ui, &mut v[notch::ULTRA_QUIET], "Ultra Quiet");
+        ui.add_space(12.0);
+        toggle(ui, &mut v[notch::FIX_GAIN], "Fix Gain to:");
+        ui.add_enabled_ui(v[notch::FIX_GAIN] >= 0.5, |ui| {
+            value_field(ui, &mut v[notch::FIX_GAIN_DB], -96.0..=48.0, "dB", 1);
+        });
+    });
+}
+
+/// Delay: a Left Channel and a Right Channel box (Delay Time -500 to 500 ms, Mix from Dry to Wet,
+/// Invert), then Delay Time Units (milliseconds only, so greyed out).
+fn delay(ui: &mut Ui, v: &mut [f64]) {
+    let pal = theme::pal();
+    for (title, at) in [("Left Channel", 0), ("Right Channel", 3)] {
+        group(ui, title, |ui| {
+            slider_row(ui, "Delay Time:", 80.0, &mut v[at], -500.0..=500.0, &[-400.0, -200.0, 0.0, 200.0, 400.0], "ms", 2);
+            slider_row(ui, "Mix:", 80.0, &mut v[at + 1], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 0);
+            ui.horizontal(|ui| {
+                ui.add_space(84.0);
+                ui.label(egui::RichText::new("Dry").size(9.0).color(pal.text_dim));
+                ui.add_space(SLIDER_W - 40.0);
+                ui.label(egui::RichText::new("Wet").size(9.0).color(pal.text_dim));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                toggle(ui, &mut v[at + 2], "Invert");
+            });
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.label("Delay Time Units:");
+        ui.add_enabled_ui(false, |ui| {
+            egui::ComboBox::from_id_salt("delay_units").selected_text("ms").show_ui(ui, |_| {});
+        });
+    });
+}
+
+/// Speech Volume Leveler: Target Volume Level and Leveling Amount, then the Advanced Settings
+/// (Target Dynamic Range, Boost Low Signals, Compressor with its Threshold, Noise Gate with its
+/// Noise Offset).
+fn speech_leveler(ui: &mut Ui, v: &mut [f64]) {
+    use wavcraft_core::effects::speech_leveler::{BOOST_LOW, COMP_THRESHOLD, COMPRESSOR, DYNAMIC_RANGE, GATE_OFFSET, NOISE_GATE};
+    const W: f32 = 150.0;
+    slider_row(ui, "Target Volume Level:", W, &mut v[0], -40.0..=0.0, &[-40.0, -30.0, -20.0, -10.0, 0.0], "dB", 1);
+    slider_row(ui, "Leveling Amount:", W, &mut v[1], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 0);
+    group(ui, "Advanced Settings", |ui| {
+        slider_row(ui, "Target Dynamic Range:", W, &mut v[DYNAMIC_RANGE], 0.0..=100.0, &[0.0, 50.0, 100.0], "dB", 1);
+        ui.horizontal(|ui| {
+            ui.add_space(W / 2.0);
+            toggle(ui, &mut v[BOOST_LOW], "Boost Low Signals");
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(W / 2.0);
+            toggle(ui, &mut v[COMPRESSOR], "Compressor");
+        });
+        let comp = v[COMPRESSOR] >= 0.5;
+        ui.add_enabled_ui(comp, |ui| {
+            slider_row(ui, "Threshold:", W, &mut v[COMP_THRESHOLD], -20.0..=0.0, &[-20.0, -15.0, -10.0, -5.0, 0.0], "dB", 1);
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(W / 2.0);
+            toggle(ui, &mut v[NOISE_GATE], "Noise Gate");
+        });
+        let gate = v[NOISE_GATE] >= 0.5;
+        ui.add_enabled_ui(gate, |ui| {
+            slider_row(ui, "Noise Offset:", W, &mut v[GATE_OFFSET], 0.0..=25.0, &[0.0, 5.0, 10.0, 15.0, 20.0, 25.0], "dB", 1);
+        });
+    });
+}
+
+/// A round knob over `range` (drag up or down), its blue value and a dim label under it, as in
+/// Audition's Dynamics.
+fn knob(ui: &mut Ui, label: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>, unit: &str, decimals: usize, log: bool) {
+    let pal = theme::pal();
+    ui.vertical(|ui| {
+        ui.set_width(70.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(70.0, 34.0), Sense::drag());
+        let (lo, hi) = (*range.start(), *range.end());
+        let to_f = |x: f64| if log { (x / lo).ln() / (hi / lo).ln() } else { (x - lo) / (hi - lo) };
+        let from_f = |f: f64| if log { lo * (hi / lo).powf(f) } else { lo + f * (hi - lo) };
+        if resp.dragged() {
+            let f = (to_f(*v) - f64::from(resp.drag_delta().y) / 150.0).clamp(0.0, 1.0);
+            *v = from_f(f);
+        }
+        let c = rect.center();
+        let r = 13.0;
+        let painter = ui.painter_at(rect);
+        painter.circle_stroke(c, r, Stroke::new(1.5, if resp.hovered() { pal.text_strong } else { pal.text }));
+        // 270 degrees of travel, from lower left to lower right.
+        let a = (135.0 + 270.0 * to_f(*v).clamp(0.0, 1.0)) as f32;
+        let dir = vec2(a.to_radians().cos(), a.to_radians().sin());
+        painter.line_segment([c + dir * 4.0, c + dir * r], Stroke::new(1.5, pal.text));
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            value_field(ui, v, range.clone(), unit, decimals);
+        });
+        ui.label(egui::RichText::new(label).color(pal.text_dim));
+    });
+}
+
+/// Dynamics: AutoGate, Compressor, Expander and Limiter side by side, each switched by its box,
+/// with Audition's knobs.
+fn dynamics(ui: &mut Ui, v: &mut [f64]) {
+    use wavcraft_core::effects::dynamics::{AUTOGATE_DB, COMP_ON, EXPAND_ON, GATE_ATTACK, GATE_HOLD, GATE_ON, GATE_RELEASE, LIMIT_ON, LIMIT_RELEASE};
+    ui.horizontal_top(|ui| {
+        group(ui, "", |ui| {
+            toggle(ui, &mut v[GATE_ON], "AutoGate");
+            ui.add_enabled_ui(v[GATE_ON] >= 0.5, |ui| {
+                ui.horizontal(|ui| {
+                    knob(ui, "Threshold", &mut v[AUTOGATE_DB], -80.0..=0.0, "dB", 1, false);
+                    knob(ui, "Attack", &mut v[GATE_ATTACK], 0.1..=200.0, "ms", 1, true);
+                });
+                ui.horizontal(|ui| {
+                    knob(ui, "Release", &mut v[GATE_RELEASE], 1.0..=2000.0, "ms", 1, true);
+                    knob(ui, "Hold", &mut v[GATE_HOLD], 0.1..=1000.0, "ms", 1, true);
+                });
+            });
+        });
+        group(ui, "", |ui| {
+            toggle(ui, &mut v[COMP_ON], "Compressor");
+            ui.add_enabled_ui(v[COMP_ON] >= 0.5, |ui| {
+                ui.horizontal(|ui| {
+                    knob(ui, "Threshold", &mut v[2], -60.0..=0.0, "dB", 1, false);
+                    knob(ui, "Ratio", &mut v[3], 1.0..=20.0, "", 1, true);
+                });
+                ui.horizontal(|ui| {
+                    knob(ui, "Attack", &mut v[6], 0.1..=200.0, "ms", 1, true);
+                    knob(ui, "Release", &mut v[7], 5.0..=2000.0, "ms", 1, true);
+                });
+                knob(ui, "MakeUp", &mut v[9], -12.0..=24.0, "dB", 1, false);
+            });
+        });
+        group(ui, "", |ui| {
+            toggle(ui, &mut v[EXPAND_ON], "Expander");
+            ui.add_enabled_ui(v[EXPAND_ON] >= 0.5, |ui| {
+                ui.horizontal(|ui| {
+                    knob(ui, "Threshold", &mut v[0], -80.0..=0.0, "dB", 1, false);
+                    knob(ui, "Ratio", &mut v[1], 1.0..=20.0, "", 1, true);
+                });
+            });
+            ui.separator();
+            toggle(ui, &mut v[LIMIT_ON], "Limiter");
+            ui.add_enabled_ui(v[LIMIT_ON] >= 0.5, |ui| {
+                ui.horizontal(|ui| {
+                    knob(ui, "Threshold", &mut v[5], -60.0..=0.0, "dB", 1, false);
+                    knob(ui, "Release", &mut v[LIMIT_RELEASE], 5.0..=2000.0, "ms", 1, true);
+                });
+            });
+        });
+    });
+}
+
+/// Echo: Left Channel and Right Channel boxes (Delay Time, Feedback, Echo Level) beside the
+/// Successive Echo Equalization (eight vertical +/-15 dB sliders), then Delay Time Units, Lock
+/// Left & Right and Echo Bounce.
+fn echo(ui: &mut Ui, v: &mut [f64]) {
+    use wavcraft_core::effects::echo::{BOUNCE, EQ, EQ_HZ, LOCK, RIGHT_MS};
+    let pal = theme::pal();
+    let lock = v[LOCK] >= 0.5;
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            for (title, at) in [("Left Channel", 0), ("Right Channel", RIGHT_MS)] {
+                group(ui, title, |ui| {
+                    let before = [v[at], v[at + 1], v[at + 2]];
+                    slider_row(ui, "Delay Time:", 80.0, &mut v[at], 1.0..=2000.0, &[0.0, 500.0, 1000.0, 1500.0, 2000.0], "ms", 2);
+                    slider_row(ui, "Feedback:", 80.0, &mut v[at + 1], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 2);
+                    slider_row(ui, "Echo Level:", 80.0, &mut v[at + 2], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 2);
+                    if lock {
+                        let other = RIGHT_MS - at;
+                        for k in 0..3 {
+                            if v[at + k] != before[k] {
+                                v[other + k] = v[at + k];
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        group(ui, "Successive Echo Equalization", |ui| {
+            ui.horizontal(|ui| {
+                for (k, hz) in EQ_HZ.iter().enumerate() {
+                    ui.vertical(|ui| {
+                        ui.set_width(40.0);
+                        ui.label(egui::RichText::new(tick_text(*hz)).color(pal.text_dim));
+                        band_slider(ui, &mut v[EQ + k], 15.0, 5.0, BAND_H, 40.0, k == 0 || k + 1 == EQ_HZ.len());
+                        ui.label(egui::RichText::new(format!("{:.1}", v[EQ + k])).color(pal.timecode));
+                    });
+                }
+            });
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Delay Time Units:");
+        ui.add_enabled_ui(false, |ui| {
+            egui::ComboBox::from_id_salt("echo_units").selected_text("ms").show_ui(ui, |_| {});
+        });
+        ui.add_space(12.0);
+        if toggle(ui, &mut v[LOCK], "Lock Left & Right") && v[LOCK] >= 0.5 {
+            for k in 0..3 {
+                v[RIGHT_MS + k] = v[k];
+            }
+        }
+        ui.add_space(12.0);
+        toggle(ui, &mut v[BOUNCE], "Echo Bounce");
+    });
+}
+
+/// Analog Delay: Mode radio buttons, then Dry Out, Wet Out, Delay (log, 10 ms to 8 s), Feedback,
+/// Trash and Spread.
+fn analog_delay(ui: &mut Ui, v: &mut [f64]) {
+    use wavcraft_core::effects::analog_delay::{DELAY, DRY, FEEDBACK, MODE, MODES, SPREAD, TRASH, WET};
+    const W: f32 = 70.0;
+    const PCT: [f64; 6] = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0];
+    const PCT2: [f64; 5] = [0.0, 50.0, 100.0, 150.0, 200.0];
+    ui.horizontal(|ui| {
+        row_label(ui, "Mode:", W + 60.0);
+        for (k, name) in MODES.iter().enumerate() {
+            if ui.radio(v[MODE] as usize == k, *name).clicked() {
+                v[MODE] = k as f64;
+            }
+        }
+    });
+    slider_row(ui, "Dry Out:", W, &mut v[DRY], 0.0..=100.0, &PCT, "%", 0);
+    slider_row(ui, "Wet Out:", W, &mut v[WET], 0.0..=100.0, &PCT, "%", 0);
+    ui.horizontal(|ui| {
+        row_label(ui, "Delay:", W);
+        tick_slider(ui, &mut v[DELAY], 10.0..=8000.0, &[10.0, 100.0, 1000.0, 8000.0], SLIDER_W, true);
+        value_field(ui, &mut v[DELAY], 10.0..=8000.0, "ms", 0);
+    });
+    slider_row(ui, "Feedback:", W, &mut v[FEEDBACK], 0.0..=200.0, &PCT2, "%", 0);
+    slider_row(ui, "Trash:", W, &mut v[TRASH], 0.0..=100.0, &PCT, "%", 0);
+    slider_row(ui, "Spread:", W, &mut v[SPREAD], 0.0..=200.0, &PCT2, "%", 0);
+}
+
+/// A menu of whole numbers `lo..=hi` over a setting (Audition's Voices and Stages).
+fn count_menu(ui: &mut Ui, id: &str, v: &mut f64, lo: usize, hi: usize) {
+    egui::ComboBox::from_id_salt(id).selected_text(format!("{}", v.round() as usize)).show_ui(ui, |ui| {
+        for n in lo..=hi {
+            ui.selectable_value(v, n as f64, n.to_string());
+        }
+    });
+}
+
+/// Chorus: Characteristics (Voices, Delay Time, Delay Rate, Feedback, Spread, Modulation Depth
+/// and Rate, Highest Quality) beside Stereo Width and Output Level.
+fn chorus(ui: &mut Ui, v: &mut [f64]) {
+    use wavcraft_core::effects::modulation::chorus::*;
+    const W: f32 = 110.0;
+    ui.horizontal_top(|ui| {
+        group(ui, "Characteristics", |ui| {
+            ui.horizontal(|ui| {
+                row_label(ui, "Voices:", W);
+                count_menu(ui, "chorus_voices", &mut v[VOICES], 1, 12);
+            });
+            slider_row(ui, "Delay Time:", W, &mut v[DELAY], 0.0..=50.0, &[0.0, 10.0, 20.0, 30.0, 40.0, 50.0], "ms", 1);
+            slider_row(ui, "Delay Rate:", W, &mut v[DELAY_RATE], 0.0..=12.0, &[0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0], "Hz", 1);
+            slider_row(ui, "Feedback:", W, &mut v[FEEDBACK], 0.0..=50.0, &[0.0, 10.0, 20.0, 30.0, 40.0, 50.0], "%", 1);
+            slider_row(ui, "Spread:", W, &mut v[SPREAD], 0.0..=200.0, &[0.0, 50.0, 100.0, 150.0, 200.0], "ms", 0);
+            slider_row(ui, "Modulation Depth:", W, &mut v[MOD_DEPTH], 0.0..=15.0, &[0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0], "dB", 1);
+            slider_row(ui, "Modulation Rate:", W, &mut v[MOD_RATE], 0.0..=30.0, &[0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0], "Hz", 1);
+            ui.horizontal(|ui| {
+                ui.add_space(W / 2.0);
+                toggle(ui, &mut v[QUALITY], "Highest Quality (utilizes more processing)");
+            });
+        });
+        ui.vertical(|ui| {
+            group(ui, "Stereo Width", |ui| {
+                toggle(ui, &mut v[AVERAGE], "Average Left & Right channel input");
+                toggle(ui, &mut v[BINAURAL], "Add Binaural Cues");
+                slider_row(ui, "Stereo Field:", 80.0, &mut v[FIELD], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 0);
+            });
+            group(ui, "Output Level", |ui| {
+                slider_row(ui, "Dry:", 80.0, &mut v[DRY], 0.0..=200.0, &[0.0, 50.0, 100.0, 150.0, 200.0], "%", 0);
+                slider_row(ui, "Wet:", 80.0, &mut v[WET], 0.0..=200.0, &[0.0, 50.0, 100.0, 150.0, 200.0], "%", 0);
+            });
+        });
+    });
+}
+
+/// Flanger: Characteristics (Initial and Final Delay Time, Stereo Phasing, Feedback,
+/// Modulation Rate with its length in beats at 120 BPM), Mode, and Mix from Dry to Wet.
+fn flanger(ui: &mut Ui, v: &mut [f64]) {
+    use wavcraft_core::effects::modulation::flanger::*;
+    let pal = theme::pal();
+    const W: f32 = 120.0;
+    group(ui, "Characteristics", |ui| {
+        slider_row(ui, "Initial Delay Time:", W, &mut v[INITIAL], 0.0..=20.0, &[0.0, 5.0, 10.0, 15.0, 20.0], "ms", 2);
+        slider_row(ui, "Final Delay Time:", W, &mut v[FINAL], 0.0..=20.0, &[0.0, 5.0, 10.0, 15.0, 20.0], "ms", 2);
+        slider_row(ui, "Stereo Phasing:", W, &mut v[PHASING], 0.0..=360.0, &[0.0, 100.0, 200.0, 300.0], "°", 0);
+        slider_row(ui, "Feedback:", W, &mut v[FEEDBACK], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 0);
+        slider_row(ui, "Modulation Rate:", W, &mut v[RATE], 0.01..=60.0, &[0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0], "Hz", 3);
+        ui.horizontal(|ui| {
+            ui.add_space(W + crate::effect_frame::SLIDER_W);
+            ui.label(egui::RichText::new(format!("{:.3} beats", 2.0 / v[RATE].max(0.01))).color(pal.timecode));
+        });
+    });
+    group(ui, "Mode", |ui| {
+        toggle(ui, &mut v[INVERTED], "Inverted");
+        toggle(ui, &mut v[SPECIAL], "Special Effects");
+        toggle(ui, &mut v[SINE], "Sinusoidal");
+    });
+    slider_row(ui, "Mix:", 60.0, &mut v[MIX], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 0);
+}
+
+/// Phaser: Stages, then Intensity, Depth, Mod Rate, Phase Diff, Upper Freq (log), Feedback, Mix
+/// and Output Gain.
+fn phaser(ui: &mut Ui, v: &mut [f64]) {
+    use wavcraft_core::effects::modulation::phaser::*;
+    const W: f32 = 80.0;
+    ui.horizontal(|ui| {
+        row_label(ui, "Stages:", W);
+        count_menu(ui, "phaser_stages", &mut v[STAGES], 1, 12);
+    });
+    slider_row(ui, "Intensity:", W, &mut v[INTENSITY], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 1);
+    slider_row(ui, "Depth:", W, &mut v[DEPTH], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 1);
+    slider_row(ui, "Mod Rate:", W, &mut v[RATE], 0.0..=5.0, &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], "Hz", 2);
+    slider_row(ui, "Phase Diff:", W, &mut v[PHASE_DIFF], -180.0..=180.0, &[-180.0, -100.0, 0.0, 100.0, 180.0], "°", 0);
+    ui.horizontal(|ui| {
+        row_label(ui, "Upper Freq:", W);
+        tick_slider(ui, &mut v[UPPER], 20.0..=20_000.0, &[20.0, 200.0, 2000.0, 20_000.0], SLIDER_W, true);
+        value_field(ui, &mut v[UPPER], 20.0..=20_000.0, "Hz", 0);
+    });
+    slider_row(ui, "Feedback:", W, &mut v[FEEDBACK], -90.0..=90.0, &[-90.0, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0], "%", 0);
+    slider_row(ui, "Mix:", W, &mut v[MIX], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 0);
+    slider_row(ui, "Output Gain:", W, &mut v[GAIN], -18.0..=6.0, &[-18.0, -15.0, -10.0, -5.0, 0.0, 5.0], "dB", 1);
 }
 
 /// Audition's Normalize dialog (a process effect: no presets, no preview): Normalize To with %

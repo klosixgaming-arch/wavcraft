@@ -54,8 +54,10 @@ pub fn unity_line(lo_db: f64, hi_db: f64) -> [(f64, f64); 2] {
 mod tests {
     use super::*;
 
+    /// The settings these tests were written for: the expander, compressor and limiter on.
     fn defaults() -> Vec<f64> {
-        Dynamics.parameters().iter().map(|d| d.default).collect()
+        let args = "gate_db=-60 expand_ratio=2 comp_ratio=3 knee_db=6 attack_ms=5 release_ms=100 comp_on=on expand_on=on limit_on=on";
+        super::super::parse_params(&Dynamics, args).unwrap_or_default()
     }
 
     fn set(params: &mut [f64], key: &str, value: f64) {

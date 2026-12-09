@@ -86,9 +86,12 @@ fn leveler() -> &'static dyn Effect {
     effects::find("speech_leveler").expect("the Speech Volume Leveler is registered")
 }
 
-/// target, amount, max gain, max cut, gate, attack, release (the order of the effect's settings).
+/// target, amount, max gain, max cut, gate, attack, release (the order of the effect's settings),
+/// then Audition's settings at their defaults.
 fn params(target: f64, amount: f64, max_gain: f64, max_cut: f64, gate: f64) -> Vec<f64> {
-    vec![target, amount, max_gain, max_cut, gate, 100.0, 300.0]
+    let mut p = vec![target, amount, max_gain, max_cut, gate, 100.0, 300.0];
+    p.extend_from_slice(&effects::Params::defaults(leveler())[7..]);
+    p
 }
 
 fn level(d: &DocState, p: &[f64], doc_range: std::ops::Range<u64>) -> DocState {
@@ -208,4 +211,34 @@ fn a_selection_not_at_frame_zero_is_levelled_and_the_rest_untouched() {
     assert!(out[..n as usize].iter().zip(&x).all(|(a, b)| a.to_bits() == b.to_bits()), "before the selection is untouched");
     let tail = rms_db(&out[3 * n as usize..]);
     assert!((tail + 18.0).abs() <= 3.0, "the selection ends at {tail:.2} dB");
+}
+
+#[test]
+fn the_noise_gate_fades_a_gap_of_noise_and_leaves_the_talk() {
+    let tmp = TempDir::new("noise-gate");
+    let mut x = speechlike(2, -18.0);
+    x.extend(noise(2, -90.0));
+    let d = doc(&tmp.0, std::slice::from_ref(&x));
+    let mut p = params(-18.0, 0.0, 12.0, 12.0, -80.0);
+    p[wavcraft_core::effects::speech_leveler::NOISE_GATE] = 1.0;
+    let out = read(&level(&d, &p, 0..0), 0);
+    let n = RATE as usize;
+    let gap = rms_db(&out[3 * n..4 * n]) - rms_db(&x[3 * n..4 * n]);
+    assert!(gap < -40.0, "the gap fell only {gap:.1} dB");
+    let talk = rms_db(&out[n..2 * n]) - rms_db(&x[n..2 * n]);
+    assert!(talk.abs() < 0.5, "the talk moved {talk:.2} dB");
+}
+
+#[test]
+fn the_compressor_holds_the_level_under_its_threshold() {
+    let tmp = TempDir::new("comp");
+    let x = speechlike(3, -10.0);
+    let d = doc(&tmp.0, std::slice::from_ref(&x));
+    let mut p = params(-10.0, 100.0, 12.0, 30.0, -80.0);
+    p[wavcraft_core::effects::speech_leveler::COMPRESSOR] = 1.0;
+    p[wavcraft_core::effects::speech_leveler::COMP_THRESHOLD] = -18.0;
+    let out = read(&level(&d, &p, 0..0), 0);
+    let n = RATE as usize;
+    let end = rms_db(&out[2 * n..]);
+    assert!(end < -14.0, "a 4:1 compressor 8 dB under the level ends at {end:.2} dB");
 }

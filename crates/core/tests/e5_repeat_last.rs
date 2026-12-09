@@ -143,12 +143,13 @@ fn e5_delete_is_not_repeatable_and_never_replaces_a_remembered_effect() {
 #[test]
 fn e5_repeat_last_reuses_the_non_default_settings_of_the_original_effects() {
     // The original table's effects, looked up by id rather than registry position. Parametric EQ
-    // carries 32 settings (with the first 10 keeping the legacy band slots) and Notch Filter 3,
+    // carries 32 settings (with the first 10 keeping the legacy band slots) and Notch Filter 22,
     // and the filters' slope is a choice index (1 is 24 dB/oct), so those vectors carry the
     // original non-default values in the current order.
     let mut eq = effects::Params::defaults(&effects::ParametricEq);
     eq[..10].copy_from_slice(&[120.0, 3.0, 1200.0, -3.0, 1.5, 6000.0, 2.0, 0.8, 6000.0, 2.0]);
-    let notch = vec![1000.0, 4.0, 48.0];
+    let mut notch = effects::Params::defaults(&effects::Notch);
+    notch[..3].copy_from_slice(&[1000.0, -48.0, 1.0]);
     let cases: [(&str, Vec<f64>, RepeatDialog); 7] = [
         ("invert", vec![], RepeatDialog::RunNow),
         ("gain", vec![-3.0], RepeatDialog::Effect(1, vec![-3.0])),

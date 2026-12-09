@@ -502,7 +502,9 @@ mod m5_tests {
         let release: Vec<&str> = slot_effects(true).iter().map(|e| e.name()).collect();
         assert!(release.contains(&"Dynamics") && !release.contains(&"DeHummer") && !release.contains(&"DeReverb"), "{release:?}");
         assert!(!release.contains(&"Noise Reduction") && !release.contains(&"Normalize"), "{release:?}");
-        assert_eq!(slot_effects(false).len(), 10);
-        assert_eq!(slot_effects(true).len(), 10);
+        // Every effect that can stream, and none of them is out of v1 (the count grows as effects
+        // gain a rack stream).
+        assert!(slot_effects(false).len() >= 10);
+        assert_eq!(slot_effects(true).len(), slot_effects(false).len());
     }
 }

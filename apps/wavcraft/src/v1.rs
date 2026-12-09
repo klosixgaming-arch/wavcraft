@@ -190,7 +190,7 @@ mod tests {
         let listed = rack(true);
         assert!(!listed.contains(&"DeHummer") && !listed.contains(&"DeReverb"), "{listed:?}");
         assert!(listed.contains(&"Dynamics"), "{listed:?}");
-        assert_eq!(rack(false).len(), 10);
+        assert!(rack(false).len() >= 10);
     }
 
     #[test]

@@ -42,8 +42,13 @@ fn doc(dir: &Path, data: &[Vec<f32>]) -> DocState {
     DocState::new(s, chans, RATE, SourceFormat::synthetic(RATE, data.len() as u16)).unwrap()
 }
 
+/// The settings these tests were written for (the expander, compressor and limiter on), with
+/// `args` on top.
+const BASE: &str = "gate_db=-60 expand_ratio=2 comp_ratio=3 knee_db=6 attack_ms=5 release_ms=100 \
+                    limit_release_ms=100 comp_on=on expand_on=on limit_on=on";
+
 fn params(args: &str) -> Vec<f64> {
-    effects::parse_params(&Dynamics, args).unwrap()
+    effects::parse_params(&Dynamics, &format!("{BASE} {args}")).unwrap()
 }
 
 /// Run Dynamics through the seam over `range` and return the whole document afterwards.
@@ -247,12 +252,15 @@ fn out_of_range_settings_are_refused() {
         "expand_ratio=0.5",
         "comp_ratio=21",
         "knee_db=13",
-        "limit_db=-30",
+        "limit_db=-61",
         "attack_ms=0",
         "release_ms=4000",
         "lookahead_ms=11",
         "makeup_db=30",
     ] {
+        assert!(effects::parse_params(&Dynamics, bad).is_err(), "{bad} should be refused");
+    }
+    for bad in ["gate_hold_ms=0", "limit_release_ms=1"] {
         assert!(effects::parse_params(&Dynamics, bad).is_err(), "{bad} should be refused");
     }
     let tmp = TempDir::new("refuse");
@@ -300,4 +308,36 @@ fn the_first_lookahead_frames_are_delayed_and_silent() {
     assert!(out[0][..l].iter().all(|v| *v == 0.0), "the first {l} frames are silent");
     assert!((out[0][l] - 0.1).abs() < 1e-6, "then the input appears, delayed: {}", out[0][l]);
     assert!((out[0][3999] - 0.1).abs() < 1e-6);
+}
+
+#[test]
+fn all_sections_off_by_default_leave_the_audio_alone() {
+    let x: Vec<f32> = (0..20_000).map(|n| 0.9 * ((n * 7919 % 2001) as f32 / 1000.0 - 1.0)).collect();
+    let tmp = TempDir::new("all-off");
+    let d = doc(&tmp.0, std::slice::from_ref(&x));
+    let cancel = AtomicBool::new(false);
+    let p = effects::Params::defaults(&Dynamics);
+    let edit = effects::apply(&Dynamics, &p, &d, 0..0, ChannelMask::ALL, Crossfades::NONE, &cancel).unwrap();
+    let mut out = vec![0.0f32; x.len()];
+    edit.state.read(0, 0, &mut out).unwrap();
+    let worst = x.iter().zip(&out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst <= 1e-6, "worst difference {worst}");
+}
+
+#[test]
+fn the_autogate_closes_below_its_threshold_and_opens_above() {
+    let frames = RATE as usize;
+    let mut x = sine(-50.0, 500.0, frames);
+    x.extend(sine(-10.0, 500.0, frames));
+    let out = effects::parse_params(&Dynamics, "gate_on=on autogate_db=-30 gate_release_ms=20").unwrap();
+    let tmp = TempDir::new("autogate");
+    let d = doc(&tmp.0, std::slice::from_ref(&x));
+    let cancel = AtomicBool::new(false);
+    let edit = effects::apply(&Dynamics, &out, &d, 0..0, ChannelMask::ALL, Crossfades::NONE, &cancel).unwrap();
+    let mut y = vec![0.0f32; x.len()];
+    edit.state.read(0, 0, &mut y).unwrap();
+    let quiet = db(peak(&y[frames / 2..frames])) - -50.0;
+    let loud = db(peak(&y[frames + frames / 2..])) - -10.0;
+    assert!(quiet < -60.0, "below the threshold the gate is shut: {quiet:.1} dB");
+    assert!(loud.abs() < 0.5, "above it the gate is open: {loud:.2} dB");
 }

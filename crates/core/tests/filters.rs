@@ -92,7 +92,7 @@ fn the_five_are_registered_with_settings() {
     }
     assert_eq!(effects::find("parametric_eq").unwrap().parameters().len(), effects::peq::COUNT);
     assert_eq!(effects::find("high_pass").unwrap().parameters().len(), 2);
-    assert_eq!(effects::find("notch").unwrap().parameters().len(), 3);
+    assert_eq!(effects::find("notch").unwrap().parameters().len(), 22);
     assert!(effects::find("dc_offset").unwrap().parameters().is_empty());
     // the slope is a choice written as the number
     let p = effects::parse_params(effects::find("high_pass").unwrap(), "cutoff=120Hz slope=24").unwrap();
@@ -126,14 +126,19 @@ fn high_pass_and_low_pass_cut_at_the_slope() {
 
 #[test]
 fn notch_cuts_its_centre_by_the_depth_and_leaves_the_rest() {
-    near(gain_at("notch", "freq=1000 q=10 depth_db=40", 1000.0), -40.0, 0.5, "notch depth at its centre");
-    near(gain_at("notch", "freq=1000 q=10 depth_db=20", 1000.0), -20.0, 0.3, "notch depth 20");
-    near(gain_at("notch", "freq=1000 q=10 depth_db=40", 100.0), 0.0, 0.1, "notch far below");
-    near(gain_at("notch", "freq=1000 q=10 depth_db=40", 10000.0), 0.0, 0.1, "notch far above");
-    // a lower Q is a wider notch: more cut half an octave away
-    let narrow = gain_at("notch", "freq=1000 q=20 depth_db=40", 1400.0);
-    let wide = gain_at("notch", "freq=1000 q=2 depth_db=40", 1400.0);
-    assert!(wide < narrow - 3.0, "wide {wide:.2} dB should cut more than narrow {narrow:.2} dB at 1.4 kHz");
+    const ONE: &str = "on2=off on3=off on4=off on5=off on6=off";
+    near(gain_at("notch", &format!("freq1=1000 gain1=-40 {ONE}"), 1000.0), -40.0, 0.5, "notch depth at its centre");
+    near(gain_at("notch", &format!("freq1=1000 gain1=-20 {ONE}"), 1000.0), -20.0, 0.3, "notch depth 20");
+    near(gain_at("notch", &format!("freq1=1000 gain1=-40 {ONE}"), 100.0), 0.0, 0.1, "notch far below");
+    near(gain_at("notch", &format!("freq1=1000 gain1=-40 {ONE}"), 10000.0), 0.0, 0.1, "notch far above");
+    // Narrow is wider than Super Narrow: more cut a sixth of an octave away
+    let wide = gain_at("notch", &format!("freq1=1000 gain1=-40 width=0 {ONE}"), 1120.0);
+    let narrow = gain_at("notch", &format!("freq1=1000 gain1=-40 width=2 {ONE}"), 1120.0);
+    assert!(wide < narrow - 3.0, "Narrow {wide:.2} dB should cut more than Super Narrow {narrow:.2} dB at 1.12 kHz");
+    // Fix Gain to gives every enabled notch that gain, and a positive one boosts.
+    near(gain_at("notch", &format!("freq1=1000 gain1=-40 fix_gain=on fix_gain_db=12 {ONE}"), 1000.0), 12.0, 0.3, "fixed boost");
+    // A notch that is off does nothing.
+    near(gain_at("notch", "on1=off on2=off on3=off on4=off on5=off on6=off", 60.0), 0.0, 0.01, "all off");
 }
 
 #[test]
@@ -210,7 +215,7 @@ fn a_selection_is_filtered_from_rest_and_the_rest_of_the_file_is_untouched() {
     let input = sine(100.0, 3 * BLOCK_FRAMES);
     let mut e = editor(&tmp.0, std::slice::from_ref(&input));
     let sel = 10_000..150_000u64;
-    run(&mut e, "notch", "freq=100 q=5 depth_db=40", sel.clone());
+    run(&mut e, "notch", "freq1=100 gain1=-40 width=0", sel.clone());
     let out = channel(&e, 0);
     assert_eq!(&out[..10_000], &input[..10_000]);
     assert_eq!(&out[150_000..], &input[150_000..]);
@@ -222,7 +227,7 @@ fn out_of_range_settings_are_refused() {
     let hp = effects::find("high_pass").unwrap();
     assert!(effects::parse_params(hp, "cutoff=5").is_err());
     assert!(effects::parse_params(hp, "slope=36").is_err());
-    assert!(effects::parse_params(effects::find("notch").unwrap(), "depth_db=90").is_err());
+    assert!(effects::parse_params(effects::find("notch").unwrap(), "gain1=-100").is_err());
     assert!(effects::parse_params(effects::find("parametric_eq").unwrap(), "mid1_q=0").is_err());
 }
 
