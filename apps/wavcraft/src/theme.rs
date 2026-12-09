@@ -502,6 +502,12 @@ pub struct Metrics {
     pub text_large: f32,
     /// Preferences dialog width.
     pub preferences_dialog_width: f32,
+    /// Preferences: the page list's width, the page area's height, the OK button's width and a
+    /// device or choice field's width.
+    pub preferences_list_width: f32,
+    pub preferences_page_height: f32,
+    pub preferences_ok_width: f32,
+    pub preferences_field_width: f32,
     /// Floating panel minimum size.
     pub float_min_width: f32,
     pub float_min_height: f32,
@@ -550,7 +556,7 @@ pub const DEFAULT_METRICS: Metrics = Metrics {
     nav_height: 34.0,
     ruler_height: 22.0,
     freq_ruler_width: 54.0,
-    amp_ruler_width: 46.0,
+    amp_ruler_width: 60.0,
     handle_grab: 6.0,
     control_height: 18.0,
     text_small: 11.0,
@@ -564,7 +570,11 @@ pub const DEFAULT_METRICS: Metrics = Metrics {
     text_10: 10.0,
     text_12: 12.0,
     text_large: 34.0,
-    preferences_dialog_width: 560.0,
+    preferences_dialog_width: 760.0,
+    preferences_list_width: 160.0,
+    preferences_page_height: 460.0,
+    preferences_ok_width: 64.0,
+    preferences_field_width: 300.0,
     float_min_width: 160.0,
     float_min_height: 100.0,
     about_dialog_width: 640.0,
@@ -632,6 +642,23 @@ pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 }
 
 /// `c` with its alpha replaced by `a` (not premultiplied).
+/// The ground of a time selection in the waveform, as in Audition: near white, with the waveform
+/// drawn dark on it (a light canvas gets a blue-grey so the selection still shows).
+pub fn selection_ground(dark_canvas: bool) -> Color32 {
+    if dark_canvas { Color32::from_rgb(232, 236, 244) } else { Color32::from_rgb(200, 212, 232) }
+}
+
+/// A light veil over a selected time range where the content keeps its own colours (the spectral
+/// display, multitrack clips).
+pub fn selection_veil() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 46)
+}
+
+/// The edge of a selected time range in the Multitrack Editor.
+pub fn selection_edge() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 90)
+}
+
 pub fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
@@ -704,7 +731,7 @@ mod tests {
         assert_eq!(m.space_10, 10.0);
         assert_eq!(m.line_width, 1.0);
         assert_eq!((m.text_10, m.text_12, m.text_large), (10.0, 12.0, 34.0));
-        assert_eq!(m.preferences_dialog_width, 560.0);
+        assert_eq!(m.preferences_dialog_width, 760.0);
         assert_eq!((m.float_min_width, m.float_min_height), (160.0, 100.0));
         assert_eq!((m.about_dialog_width, m.about_dialog_height), (640.0, 480.0));
         assert_eq!((m.shortcuts_dialog_width, m.shortcuts_dialog_height), (420.0, 560.0));
@@ -739,6 +766,10 @@ mod tests {
             m.text_12,
             m.text_large,
             m.preferences_dialog_width,
+            m.preferences_list_width,
+            m.preferences_page_height,
+            m.preferences_ok_width,
+            m.preferences_field_width,
             m.float_min_width,
             m.float_min_height,
             m.about_dialog_width,

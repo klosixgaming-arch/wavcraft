@@ -54,6 +54,8 @@ const KEY_SNAP_FINE: &str = "snap_ruler_fine";
 const KEY_SNAP_EDGES: &str = "snap_edges";
 const KEY_SNAP_MARKERS: &str = "snap_markers";
 const KEY_RIGHT_CLICK: &str = "right_click";
+/// Preferences > General > Mouse Wheel Zoom: `playhead` zooms at the playhead instead of the pointer.
+const KEY_WHEEL_ZOOM: &str = "wheel_zoom";
 const KEY_HIDDEN_PANELS: &str = "hidden_panels";
 const KEY_DITHER: &str = "dither";
 const KEY_DITHER_TYPE: &str = "dither_type";
@@ -185,6 +187,7 @@ const FILE_ONLY_KEYS: &[&str] = &[
     KEY_DITHER_TYPE,
     KEY_DITHER_SHAPING,
     KEY_RIGHT_CLICK,
+    KEY_WHEEL_ZOOM,
     KEY_CUSTOM_FPS,
     KEY_AMP_SCALE,
     KEY_CHANNEL_LAYOUT,
@@ -528,6 +531,10 @@ pub struct Settings {
     /// Right-click in the waveform opens a context menu instead of moving the nearest selection
     /// edge to the click (Audition's preference; off is its default).
     pub right_click_menu: bool,
+    /// The mouse wheel zooms time at the playhead rather than at the pointer (Audition's Preferences >
+    /// General > Mouse Wheel Zoom; off, the pointer, is its default). Ctrl over the time ruler
+    /// zooms at the other one.
+    pub wheel_zoom_playhead: bool,
     /// Ids of the panels the person hid (`crate::panels`); a panel not listed is shown.
     pub hidden_panels: Vec<String>,
     /// Dither when a save reduces bit depth (item A4; off by default, as in Audition). Kept as
@@ -655,7 +662,8 @@ impl Default for Settings {
             session_folder: None,
             recordings_folder: None,
             language: None,
-            right_click_menu: false,
+            right_click_menu: true,
+            wheel_zoom_playhead: false,
             hidden_panels: Vec::new(),
             dither: false,
             dither_type: DitherType::Triangular,
@@ -1075,7 +1083,9 @@ impl Settings {
             }
             KEY_TRUE_PEAK => self.true_peak_ceiling_dbtp = parse_range(key, value, MIN_TRUE_PEAK_DBTP, MAX_TRUE_PEAK_DBTP, "dBTP")?,
             KEY_ZOOM_FACTOR => self.zoom_factor = parse_range(key, value, MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR, "times")?,
-            KEY_RIGHT_CLICK => self.right_click_menu = value.eq_ignore_ascii_case("menu"),
+            // `extend` keeps the old right-click (the nearest selection edge moves to the click); anything else is the menu.
+            KEY_RIGHT_CLICK => self.right_click_menu = !value.eq_ignore_ascii_case("extend"),
+            KEY_WHEEL_ZOOM => self.wheel_zoom_playhead = value.eq_ignore_ascii_case("playhead"),
             KEY_EXTEND_SELECTION => self.extend_selection = choose(key, value, ExtendSelection::from_name, ExtendSelection::NAMES)?,
             KEY_CONTEXT_CHANNELS => self.context_channel_editing = parse_bool(key, value)?,
             KEY_LARGE_CONTROLS => self.large_controls = parse_bool(key, value)?,
@@ -1221,9 +1231,13 @@ impl Settings {
             out.push_str("# spectral_view: the spectral display's lowest and highest Hz, and lin, log_partial or log.\n");
             out.push_str(&format!("{KEY_SPECTRAL_VIEW} = {} {} {}\n", v.min_hz, v.max_hz, v.scale().word()));
         }
-        if self.right_click_menu {
-            out.push_str("# right_click: `menu` opens a context menu on right-click; left out (the default), a right-click moves the nearest selection edge to the click.\n");
-            out.push_str(&format!("{KEY_RIGHT_CLICK} = menu\n"));
+        if self.wheel_zoom_playhead {
+            out.push_str("# wheel_zoom: `playhead` zooms at the playhead; left out (the default), the wheel zooms at the pointer.\n");
+            out.push_str(&format!("{KEY_WHEEL_ZOOM} = playhead\n"));
+        }
+        if !self.right_click_menu {
+            out.push_str("# right_click: `extend` moves the nearest selection edge to a right-click; left out (the default), a right-click opens the context menu, as in Audition.\n");
+            out.push_str(&format!("{KEY_RIGHT_CLICK} = extend\n"));
         }
         if !self.hidden_panels.is_empty() {
             out.push_str("# hidden_panels: ids of panels hidden in the Window menu, comma separated (empty: all shown).\n");
@@ -1403,7 +1417,7 @@ impl Settings {
 
 /// The start of every comment line `Settings::to_text` can write. `merge_into` drops the old
 /// file's copies of these, so each save leaves one copy; other modules' comments are kept.
-const OWN_COMMENTS: [&str; 23] = [
+const OWN_COMMENTS: [&str; 24] = [
     "# WavCraft settings.",
     "# session_folder:",
     "# session_folder_hex:",
@@ -1411,6 +1425,7 @@ const OWN_COMMENTS: [&str; 23] = [
     "# status_fields:",
     "# spectral_view:",
     "# right_click:",
+    "# wheel_zoom:",
     "# hidden_panels:",
     "# crossfade_*_ms:",
     "# save_include_metadata:",

@@ -322,8 +322,9 @@ impl Default for AmpZoom {
 /// How the amplitude ruler labels the scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AmpScale {
-    Db,
+    /// The default, as in Audition: decibels from 0 dB at the lane edges.
     #[default]
+    Db,
     Percent,
     Samples,
     Normalized,

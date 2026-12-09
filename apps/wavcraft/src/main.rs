@@ -30,10 +30,12 @@ mod menus;
 mod meters_ui;
 mod mixer;
 mod mixpaste;
+mod mt_rack;
 mod multitrack_ui;
 mod noise_reduction_ui;
 mod notices;
 mod oscb;
+mod parametric_eq_ui;
 mod player;
 mod playlist_panel;
 mod rec_input;
@@ -51,6 +53,7 @@ mod theme;
 mod transcript_run;
 mod v1;
 mod video;
+mod wheel;
 #[cfg(windows)]
 mod win_acl;
 

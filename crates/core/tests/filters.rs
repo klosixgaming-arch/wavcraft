@@ -90,7 +90,7 @@ fn the_five_are_registered_with_settings() {
         assert!(effects::find(id).is_some(), "{id}");
         assert!(by_name(&format!("effect.{id}")).is_some(), "effect.{id} in the action table");
     }
-    assert_eq!(effects::find("parametric_eq").unwrap().parameters().len(), 10);
+    assert_eq!(effects::find("parametric_eq").unwrap().parameters().len(), effects::peq::COUNT);
     assert_eq!(effects::find("high_pass").unwrap().parameters().len(), 2);
     assert_eq!(effects::find("notch").unwrap().parameters().len(), 3);
     assert!(effects::find("dc_offset").unwrap().parameters().is_empty());
@@ -224,4 +224,72 @@ fn out_of_range_settings_are_refused() {
     assert!(effects::parse_params(hp, "slope=36").is_err());
     assert!(effects::parse_params(effects::find("notch").unwrap(), "depth_db=90").is_err());
     assert!(effects::parse_params(effects::find("parametric_eq").unwrap(), "mid1_q=0").is_err());
+}
+
+#[test]
+fn parametric_eq_extended_bands_hp_lp_slopes_gain_bypass_and_presets() {
+    use effects::{Effect, PEQ_PASS_SLOPES, ParametricEq, parametric_eq_factory_presets, parametric_eq_response_db, peq};
+
+    let mut params: Vec<f64> = ParametricEq.parameters().iter().map(|d| d.default).collect();
+    assert_eq!(params.len(), peq::COUNT);
+    assert_eq!(PEQ_PASS_SLOPES.len(), 7);
+
+    // Default curve is completely flat (0 dB across 20..20kHz).
+    for hz in [30.0, 200.0, 1000.0, 8000.0, 16_000.0] {
+        let db = parametric_eq_response_db(&params, hz, f64::from(RATE));
+        assert!(db.abs() < 1e-3, "default curve should be flat at {hz} Hz, got {db} dB");
+    }
+
+    // Band 3 (+12 dB at 1 kHz) boosts 1 kHz; disabling band 3 bit in BAND_MASK flattens it again.
+    params[peq::B3_FREQ] = 1000.0;
+    params[peq::B3_GAIN] = 12.0;
+    params[peq::B3_Q] = 2.0;
+    let boosted = parametric_eq_response_db(&params, 1000.0, f64::from(RATE));
+    assert!((boosted - 12.0).abs() < 0.25, "band 3 should boost ~12 dB at 1 kHz, got {boosted}");
+    params[peq::BAND_MASK] = f64::from(peq::ALL_BANDS & !peq::BIT_B3);
+    assert!(parametric_eq_response_db(&params, 1000.0, f64::from(RATE)).abs() < 1e-3);
+    params[peq::BAND_MASK] = f64::from(peq::ALL_BANDS);
+
+    // HP filter with 48 dB/Oct slope attenuates 60 Hz strongly when cutoff is 400 Hz.
+    params[peq::B3_GAIN] = 0.0;
+    params[peq::HP_ON] = 1.0;
+    params[peq::HP_FREQ] = 400.0;
+    params[peq::HP_SLOPE] = 6.0; // 48 dB/Oct
+    let hp_att = parametric_eq_response_db(&params, 60.0, f64::from(RATE));
+    assert!(hp_att < -40.0, "48 dB/Oct HP at 400 Hz must cut 60 Hz by >40 dB, got {hp_att}");
+
+    // Audio processing: Ultra-Quiet mode + Master Gain (+6 dB) doubles amplitude of 1 kHz sine,
+    // and master power = 0 bypasses processing identically.
+    let tmp = TempDir::new("peq_ext");
+    let tone = sine(1000.0, RATE as usize);
+    let mut e = editor(&tmp.0, std::slice::from_ref(&tone));
+    let mut stream_params: Vec<f64> = ParametricEq.parameters().iter().map(|d| d.default).collect();
+    stream_params[peq::MASTER_GAIN] = 6.0;
+    stream_params[peq::ULTRA_QUIET] = 1.0;
+    let out_gain = {
+        let mut s = ParametricEq.stream(&stream_params, 1, RATE).unwrap().unwrap();
+        let mut buf = vec![0.0f32; tone.len()];
+        s.process_block(&[&tone], &mut [&mut buf]);
+        buf
+    };
+    let ratio = rms(&out_gain[RATE as usize / 4..]) / rms(&tone[RATE as usize / 4..]);
+    assert!((ratio - 2.0).abs() < 0.05, "+6 dB master gain should ~2x RMS, got {ratio}");
+
+    stream_params[peq::POWER] = 0.0;
+    let out_bypass = {
+        let mut s = ParametricEq.stream(&stream_params, 1, RATE).unwrap().unwrap();
+        let mut buf = vec![0.0f32; tone.len()];
+        s.process_block(&[&tone], &mut [&mut buf]);
+        buf
+    };
+    assert_eq!(out_bypass, tone, "master power=0 must bypass identically");
+
+    // Factory presets validate cleanly.
+    let presets = parametric_eq_factory_presets();
+    assert!(presets.len() >= 6);
+    for (name, vals) in presets {
+        assert_eq!(vals.len(), peq::COUNT, "preset {name} param count");
+        assert!(effects::validate(&ParametricEq, &vals).is_ok(), "preset {name} must validate");
+    }
+    let _ = &mut e;
 }

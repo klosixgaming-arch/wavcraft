@@ -136,7 +136,7 @@ bar_entries! {
     MIX_PASTE: (Feature::MixPaste.menu_text(), false, Some(Feature::MixPaste)),
     EDIT_SHORTCUTS: ("Keyboard Shortcuts…", false, None),
     PREFERENCES: ("Preferences…", false, None),
-    EFFECTS_RACK: ("Effects Rack…", false, None),
+    EFFECTS_RACK: ("Show Effects Rack", false, None),
     SAVE_NOISE_PRINT: ("Save Noise Print…", false, None),
     LOAD_NOISE_PRINT: ("Load Noise Print…", false, None),
     DIAGNOSTICS: (Feature::Diagnostics.menu_text(), false, Some(Feature::Diagnostics)),
@@ -438,6 +438,49 @@ pub fn glyph(item: &Item) -> &'static str {
     }
 }
 
+/// The effects the Effects menu lists at its top, as Audition's does (before Generate).
+pub const EFFECTS_TOP: &[&str] = &["effect.invert", "effect.reverse"];
+
+/// The Effects menu's submenus, in Audition's order, and the effects (by action name) each holds.
+/// A submenu with nothing in this build is left out; an effect in none of them goes under Other.
+pub const EFFECT_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Amplitude and Compression",
+        &[
+            "effect.amplify",
+            "effect.channel_mixer",
+            "effect.deesser",
+            "effect.dynamics",
+            "effect.fade_in",
+            "effect.fade_out",
+            "effect.fadeIn.linear",
+            "effect.fadeIn.cosine",
+            "effect.fadeOut.linear",
+            "effect.fadeOut.cosine",
+            "effect.gain",
+            "effect.normalize",
+            "effect.speech_leveler",
+        ],
+    ),
+    ("Delay and Echo", &["effect.delay"]),
+    ("Diagnostics", &[]),
+    ("Filter and EQ", &["effect.fft_filter", "effect.graphic_eq", "effect.high_pass", "effect.low_pass", "effect.notch", "effect.parametric_eq"]),
+    ("Modulation", &[]),
+    (
+        "Noise Reduction / Restoration",
+        &["effect.noise_reduction", "effect.dc_offset", "effect.phase_correction", "effect.dehummer", "effect.dereverb"],
+    ),
+    ("Reverb", &["effect.reverb", "effect.plate"]),
+    ("Special", &["effect.saturator"]),
+    ("Stereo Imagery", &[]),
+    ("Time and Pitch", &["effect.pitch_shift", "effect.time_shift"]),
+];
+
+/// The Effects submenu (from [`EFFECT_GROUPS`]) an effect action belongs in, if any.
+pub fn effect_group(name: &str) -> Option<&'static str> {
+    EFFECT_GROUPS.iter().find(|(_, names)| names.contains(&name)).map(|(group, _)| *group)
+}
+
 /// The extra entries the Effects menu draws after its effects and noise-print rows. Plain data,
 /// like `toolbar()`: Run Episode Check (`check.run`).
 pub fn effects_extra() -> Vec<Entry> {
@@ -576,6 +619,20 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), n.len());
+    }
+
+    #[test]
+    fn every_effect_has_one_place_in_the_effects_menu() {
+        let mut seen = std::collections::HashSet::new();
+        for (group, names) in EFFECT_GROUPS {
+            for n in *names {
+                assert!(seen.insert(*n), "{n} is in two submenus (last {group})");
+                assert!(!EFFECTS_TOP.contains(n), "{n} is both at the top and in {group}");
+            }
+        }
+        let rows: Vec<&str> = wavcraft_core::actions::all_actions().filter(|a| a.name.starts_with("effect.")).map(|a| a.name).collect();
+        let unplaced: Vec<&&str> = rows.iter().filter(|n| !EFFECTS_TOP.contains(n) && effect_group(n).is_none()).collect();
+        assert!(unplaced.is_empty(), "effects with no submenu (they land under Other): {unplaced:?}");
     }
 
     #[test]
