@@ -229,9 +229,9 @@ fn f1_open_stream_refuses_effects_that_cannot_stream() {
     assert!(RackProcessor::new(&rack_for("normalize", ""), 1, RATE).is_err());
 }
 
-/// Settings that make each slot effect change the audio. Five of them pass audio through at
-/// their defaults (Gain, Parametric EQ, Amplify, Channel Mixer and Dynamics, whose sections are
-/// all off), so they get a setting that changes it. Channel Mixer needs two channels: with one it passes audio through by design.
+/// Settings that make each slot effect change the audio. Six of them pass audio through at
+/// their defaults (Gain, Parametric EQ, Amplify, Channel Mixer, and Dynamics and Guitar Suite,
+/// whose sections are all off or bypassed), so they get a setting that changes it. Channel Mixer needs two channels: with one it passes audio through by design.
 fn slot_args(id: &str) -> &'static str {
     match id {
         "gain" => "gain_db=-6",
@@ -239,6 +239,7 @@ fn slot_args(id: &str) -> &'static str {
         "amplify" => "left_db=3",
         "channel_mixer" => "l_from_r=50",
         "dynamics" => "comp_on=on comp_ratio=3",
+        "guitar_suite" => "dist_bypass=off dist_amount=50",
         _ => "",
     }
 }

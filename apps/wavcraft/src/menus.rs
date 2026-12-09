@@ -465,13 +465,13 @@ pub const EFFECT_GROUPS: &[(&str, &[&str])] = &[
     ("Delay and Echo", &["effect.analog_delay", "effect.delay", "effect.echo"]),
     ("Diagnostics", &[]),
     ("Filter and EQ", &["effect.fft_filter", "effect.graphic_eq", "effect.high_pass", "effect.low_pass", "effect.notch", "effect.parametric_eq"]),
-    ("Modulation", &["effect.chorus", "effect.flanger", "effect.phaser"]),
+    ("Modulation", &["effect.chorus", "effect.chorus_flanger", "effect.flanger", "effect.phaser"]),
     (
         "Noise Reduction / Restoration",
         &["effect.noise_reduction", "effect.dc_offset", "effect.phase_correction", "effect.dehummer", "effect.dereverb"],
     ),
     ("Reverb", &["effect.reverb", "effect.plate"]),
-    ("Special", &["effect.saturator"]),
+    ("Special", &["effect.guitar_suite", "effect.saturator"]),
     ("Stereo Imagery", &[]),
     ("Time and Pitch", &["effect.pitch_shift", "effect.time_shift"]),
 ];

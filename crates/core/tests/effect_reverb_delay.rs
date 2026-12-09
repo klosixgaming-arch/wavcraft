@@ -232,3 +232,25 @@ fn modulation_effects_keep_the_dry_part_and_add_a_moving_copy() {
     let out = read(&run("phaser", "", &d2, 0..0), 0);
     assert!(out.iter().all(|v| v.is_finite() && v.abs() < 1.0), "phaser stays bounded");
 }
+
+#[test]
+fn guitar_suite_distortions_follow_the_measured_curves_and_boxes_colour_the_sound() {
+    use wavcraft_core::effects::guitar_suite::distortion_curve;
+    // At 50 %, as measured from Audition: small-signal gain and ceiling.
+    let (g, c) = distortion_curve(0, 50.0);
+    assert!((20.0 * g.log10() - 13.05).abs() < 0.01 && (c - 0.316).abs() < 1e-9);
+    let (g, c) = distortion_curve(2, 100.0);
+    assert!((20.0 * g.log10() - 44.5).abs() < 0.5 && (c - 0.108).abs() < 1e-3);
+    let tmp = TempDir::new("guitar");
+    let tone: Vec<f32> = (0..RATE as usize).map(|n| (std::f64::consts::PI * 2.0 * 1000.0 * n as f64 / RATE as f64).sin() as f32).collect();
+    let d = doc(&tmp.0, &[tone]);
+    // Straight Fuzz alone: a hard clip at the ceiling.
+    let out = read(&run("guitar_suite", "dist_bypass=off dist_type=2 dist_amount=50", &d, 0..0), 0);
+    let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!((peak - 0.207).abs() < 0.002, "clip ceiling {peak}");
+    // Every box changes the sound and stays bounded.
+    for b in 0..15 {
+        let out = read(&run("guitar_suite", &format!("box_bypass=off box={b}"), &d, 0..0), 0);
+        assert!(out.iter().all(|v| v.is_finite() && v.abs() < 20.0), "box {b}");
+    }
+}

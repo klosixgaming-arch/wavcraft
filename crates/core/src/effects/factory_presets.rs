@@ -520,6 +520,56 @@ pub fn factory_presets(id: &str) -> Vec<(&'static str, Vec<f64>)> {
                 out.push((name, v.to_vec()));
             }
         }
+        "guitar_suite" => {
+            // Compressor Amount and Bypass; Filter, Type, Frequency, Resonance and Bypass; Distortion
+            // Type, Amount and Bypass; Amplifier Box and Bypass; Mix.
+            let list: [(&'static str, [f64; 13]); 18] = [
+                ("Big And Dumb", [70.0, 0.0, 0.0, 0.0, 1000.0, 20.0, 1.0, 1.0, 72.0, 0.0, 4.0, 0.0, 100.0]),
+                ("Breakfast of Radiation", [61.0, 0.0, 0.0, 2.0, 674.0, 100.0, 0.0, 0.0, 59.0, 0.0, 3.0, 0.0, 50.0]),
+                ("Driven Box", [51.0, 0.0, 0.0, 0.0, 20000.0, 0.0, 1.0, 0.0, 50.0, 1.0, 6.0, 0.0, 100.0]),
+                ("Drum Suite", [100.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 1.0, 0.0, 44.0, 0.0, 13.0, 0.0, 50.0]),
+                ("Drunken Filter", [29.0, 0.0, 5.0, 0.0, 522.0, 34.0, 0.0, 0.0, 56.0, 0.0, 6.0, 0.0, 100.0]),
+                ("Fundamental Frequency", [0.0, 1.0, 5.0, 2.0, 420.0, 95.0, 0.0, 0.0, 0.0, 1.0, 9.0, 0.0, 50.0]),
+                ("Gadget Kick", [50.0, 1.0, 0.0, 0.0, 180.0, 30.0, 0.0, 0.0, 30.0, 0.0, 0.0, 1.0, 50.0]),
+                ("Grade A", [50.0, 1.0, 3.0, 1.0, 880.0, 50.0, 0.0, 2.0, 50.0, 0.0, 0.0, 1.0, 50.0]),
+                ("Lowest Fidelity", [70.0, 0.0, 3.0, 2.0, 1549.0, 54.0, 0.0, 0.0, 55.0, 0.0, 6.0, 1.0, 100.0]),
+                ("Metal Screamer", [0.0, 1.0, 2.0, 0.0, 20000.0, 0.0, 0.0, 2.0, 100.0, 0.0, 4.0, 0.0, 100.0]),
+                ("Mix-n-Mojo", [100.0, 0.0, 1.0, 0.0, 6000.0, 30.0, 0.0, 0.0, 33.0, 0.0, 7.0, 0.0, 50.0]),
+                ("Rez Box", [63.0, 0.0, 0.0, 0.0, 4593.0, 78.0, 0.0, 0.0, 46.0, 0.0, 1.0, 0.0, 100.0]),
+                ("Ridiculous Resonance", [100.0, 0.0, 0.0, 0.0, 1876.0, 100.0, 0.0, 0.0, 69.0, 0.0, 9.0, 0.0, 100.0]),
+                ("Slightly Burned", [0.0, 1.0, 1.0, 0.0, 20000.0, 48.0, 0.0, 1.0, 100.0, 0.0, 6.0, 1.0, 100.0]),
+                ("Spasm", [50.0, 1.0, 6.0, 1.0, 1870.0, 100.0, 0.0, 2.0, 10.0, 0.0, 2.0, 0.0, 50.0]),
+                ("Supermarket Speakers", [100.0, 0.0, 1.0, 1.0, 1876.0, 47.0, 0.0, 0.0, 44.0, 0.0, 9.0, 0.0, 89.0]),
+                ("The Old School", [100.0, 0.0, 1.0, 2.0, 766.0, 0.0, 0.0, 2.0, 100.0, 0.0, 6.0, 1.0, 100.0]),
+                ("Tin Can Telephony", [61.0, 0.0, 1.0, 2.0, 2800.0, 85.0, 0.0, 1.0, 0.0, 1.0, 2.0, 0.0, 50.0]),
+            ];
+            for (name, v) in list {
+                out.push((name, v.to_vec()));
+            }
+        }
+        "chorus_flanger" => {
+            // Mode (0 Chorus, 1 Flanger), Speed, Width, Intensity, Transience.
+            for (name, mode, speed, width, intensity, transience) in [
+                ("Aggressive Flange", 1.0, 2.7, 86.0, 87.0, 52.0),
+                ("Heavy Chorus", 0.0, 3.9, 16.0, 100.0, 81.0),
+                ("High Voice", 0.0, 2.2, 33.0, 59.0, 0.0),
+                ("Metallic Vibrato", 1.0, 10.0, 17.0, 100.0, 0.0),
+                ("Mild Tension", 0.0, 1.4, 76.0, 69.0, 66.0),
+                ("Smooth Chorus", 0.0, 0.1, 100.0, 83.0, 30.0),
+                ("Springy Flanger", 1.0, 5.1, 83.0, 33.0, 20.0),
+                ("Subtle Flanger", 1.0, 2.1, 17.0, 33.0, 0.0),
+                ("Swirl Pool", 0.0, 0.1, 100.0, 89.0, 70.0),
+                ("Thick Chorus", 0.0, 6.0, 47.0, 100.0, 0.0),
+                ("Vocal Thickening", 0.0, 2.0, 100.0, 37.0, 0.0),
+                ("Water Flange", 1.0, 0.9, 58.0, 73.0, 86.0),
+            ] {
+                out.push(preset(
+                    e,
+                    name,
+                    &[("mode", mode), ("speed", speed), ("width", width), ("intensity", intensity), ("transience", transience)],
+                ));
+            }
+        }
         "parametric_eq" => {
             out = parametric_eq_factory_presets();
             if out.first().is_none_or(|(n, _)| *n != DEFAULT) {
@@ -570,6 +620,8 @@ mod tests {
         assert_eq!(factory_presets("chorus").len(), 15);
         assert_eq!(factory_presets("flanger").len(), 18);
         assert_eq!(factory_presets("phaser").len(), 18);
+        assert_eq!(factory_presets("guitar_suite").len(), 19);
+        assert_eq!(factory_presets("chorus_flanger").len(), 13);
         assert_eq!(factory_presets("speech_leveler").len(), 5);
         let swap = factory_presets("channel_mixer");
         assert_eq!(swap.iter().find(|(n, _)| *n == "Swap Left & Right").map(|(_, v)| v[..4].to_vec()), Some(vec![0.0, 100.0, 100.0, 0.0]));

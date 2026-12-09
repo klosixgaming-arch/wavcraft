@@ -1,6 +1,7 @@
 //! The bodies of the effect dialogs, each laid out after the matching Audition 2025 dialog
-//! (recorded 2026-12-09): Amplify, Analog Delay, Channel Mixer, Chorus, DeEsser, Delay, Dynamics, Echo, Graphic Equalizer,
-//! Flanger, Notch Filter, Phaser, Pitch Shifter, Speech Volume Leveler and
+//! (recorded 2026-12-09): Amplify, Analog Delay, Channel Mixer, Chorus, Chorus/Flanger, DeEsser,
+//! Delay, Dynamics, Echo, Flanger, Graphic Equalizer, Guitar Suite, Notch Filter, Phaser, Pitch
+//! Shifter, Speech Volume Leveler and
 //! Normalize, plus an Audition-styled body for every other effect (dim right-aligned labels,
 //! tick-labelled sliders, blue values). The frame around them is [`crate::effect_frame`].
 //!
@@ -45,6 +46,8 @@ pub fn body(ui: &mut Ui, effect_id: &str, descs: &[ParamDesc], values: &mut [f64
         "chorus" => chorus(ui, values),
         "flanger" => flanger(ui, values),
         "phaser" => phaser(ui, values),
+        "guitar_suite" => guitar_suite(ui, values),
+        "chorus_flanger" => chorus_flanger(ui, values),
         _ => generic(ui, descs, values),
     }
 }
@@ -698,6 +701,79 @@ fn phaser(ui: &mut Ui, v: &mut [f64]) {
     slider_row(ui, "Feedback:", W, &mut v[FEEDBACK], -90.0..=90.0, &[-90.0, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0], "%", 0);
     slider_row(ui, "Mix:", W, &mut v[MIX], 0.0..=100.0, &[0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "%", 0);
     slider_row(ui, "Output Gain:", W, &mut v[GAIN], -18.0..=6.0, &[-18.0, -15.0, -10.0, -5.0, 0.0, 5.0], "dB", 1);
+}
+
+/// Guitar Suite: Compressor and Filter on the left, Distortion, Amplifier and Mix on the right,
+/// each box with its Bypass.
+fn guitar_suite(ui: &mut Ui, v: &mut [f64]) {
+    use wavcraft_core::effects::guitar_suite::*;
+    const W: f32 = 80.0;
+    let pct = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0];
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            group(ui, "Compressor", |ui| {
+                slider_row(ui, "Amount:", W, &mut v[COMP_AMOUNT], 0.0..=100.0, &pct, "%", 0);
+                toggle(ui, &mut v[COMP_BYPASS], "Bypass");
+            });
+            group(ui, "Filter", |ui| {
+                ui.horizontal(|ui| {
+                    row_label(ui, "Filter:", W);
+                    choice_menu(ui, "gs_filter", &mut v[FILTER], &FILTERS);
+                });
+                ui.horizontal(|ui| {
+                    row_label(ui, "Type:", W);
+                    choice_menu(ui, "gs_filter_type", &mut v[FILTER_TYPE], &FILTER_TYPES);
+                });
+                ui.horizontal(|ui| {
+                    row_label(ui, "Frequency:", W);
+                    tick_slider(ui, &mut v[FILTER_FREQ], 20.0..=20_000.0, &[20.0, 200.0, 2000.0, 20_000.0], SLIDER_W, true);
+                    value_field(ui, &mut v[FILTER_FREQ], 20.0..=20_000.0, "Hz", 0);
+                });
+                slider_row(ui, "Resonance:", W, &mut v[FILTER_RES], 0.0..=100.0, &pct, "%", 0);
+                toggle(ui, &mut v[FILTER_BYPASS], "Bypass");
+            });
+        });
+        ui.vertical(|ui| {
+            group(ui, "Distortion", |ui| {
+                ui.horizontal(|ui| {
+                    row_label(ui, "Type:", W);
+                    choice_menu(ui, "gs_dist", &mut v[DIST_TYPE], &DISTORTIONS);
+                });
+                slider_row(ui, "Amount:", W, &mut v[DIST_AMOUNT], 0.0..=100.0, &pct, "%", 0);
+                toggle(ui, &mut v[DIST_BYPASS], "Bypass");
+            });
+            group(ui, "Amplifier", |ui| {
+                ui.horizontal(|ui| {
+                    row_label(ui, "Box:", W);
+                    choice_menu(ui, "gs_box", &mut v[BOX], &BOXES);
+                });
+                toggle(ui, &mut v[BOX_BYPASS], "Bypass");
+            });
+            group(ui, "Mix", |ui| {
+                slider_row(ui, "Amount:", W, &mut v[MIX], 0.0..=100.0, &pct, "%", 0);
+            });
+        });
+    });
+}
+
+/// Chorus/Flanger: Mode, then Speed, Width, Intensity and Transience.
+fn chorus_flanger(ui: &mut Ui, v: &mut [f64]) {
+    use wavcraft_core::effects::chorus_flanger::*;
+    const W: f32 = 80.0;
+    let pct = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0];
+    ui.horizontal(|ui| {
+        row_label(ui, "Mode:", W + 40.0);
+        if ui.radio(v[MODE] < 0.5, "Chorus").clicked() {
+            v[MODE] = 0.0;
+        }
+        if ui.radio(v[MODE] >= 0.5, "Flanger").clicked() {
+            v[MODE] = 1.0;
+        }
+    });
+    slider_row(ui, "Speed:", W, &mut v[SPEED], 0.0..=10.0, &[0.0, 2.0, 4.0, 6.0, 8.0, 10.0], "Hz", 1);
+    slider_row(ui, "Width:", W, &mut v[WIDTH], 0.0..=100.0, &pct, "%", 0);
+    slider_row(ui, "Intensity:", W, &mut v[INTENSITY], 0.0..=100.0, &pct, "%", 0);
+    slider_row(ui, "Transience:", W, &mut v[TRANSIENCE], 0.0..=100.0, &pct, "%", 0);
 }
 
 /// Audition's Normalize dialog (a process effect: no presets, no preview): Normalize To with %

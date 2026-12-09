@@ -20,6 +20,7 @@ pub mod analog_delay;
 #[cfg(test)]
 mod card129_tests;
 mod channel_mixer;
+pub mod chorus_flanger;
 mod compare;
 mod deesser;
 mod dehummer;
@@ -35,6 +36,7 @@ pub mod fade;
 mod fft_filter;
 mod gain;
 mod graphic_eq;
+pub mod guitar_suite;
 pub mod modulation;
 mod noise_reduction;
 mod normalize;
@@ -393,6 +395,8 @@ pub static REGISTRY: &[&dyn Effect] = &[
     &modulation::Chorus,
     &modulation::Flanger,
     &modulation::Phaser,
+    &guitar_suite::GuitarSuite,
+    &chorus_flanger::ChorusFlanger,
 ];
 
 /// Every registered effect.
