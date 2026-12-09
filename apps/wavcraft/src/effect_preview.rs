@@ -32,6 +32,8 @@ const TARGET_FILL_FRAMES: usize = 2048;
 
 enum Msg {
     Params(Vec<f64>),
+    /// The dialog's Power button: `true` plays the selection dry.
+    Bypass(bool),
     Stop,
 }
 
@@ -103,6 +105,11 @@ impl EffectPreview {
     /// through [`EffectPreview::error`].
     pub fn set_params(&self, params: Vec<f64>) {
         let _ = self.tx.send(Msg::Params(params));
+    }
+
+    /// Play the selection dry (`true`) or through the effect, as the dialog's Power button says.
+    pub fn set_bypass(&self, bypass: bool) {
+        let _ = self.tx.send(Msg::Bypass(bypass));
     }
 
     /// The first failure the worker reported, if any.
@@ -245,6 +252,7 @@ fn run(doc: DocState, effect: &dyn Effect, params: Vec<f64>, range: Range<u64>, 
                         set_error(&error, err.to_string());
                     }
                 }
+                Ok(Msg::Bypass(on)) => preview.set_bypass(on),
                 Ok(Msg::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
             }

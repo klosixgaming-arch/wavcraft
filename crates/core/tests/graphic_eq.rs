@@ -175,9 +175,11 @@ fn one_undo_restores_and_the_step_is_named() {
     assert_eq!(read(e.history.current(), 0), data[0]);
 }
 
+/// Sliders reach -60 to +60 dB (Audition's Quick Hi-Pass Filter preset sets -60), so +61 dB is refused.
 #[test]
-fn thirty_db_is_refused() {
-    let p = settings(0, &[(1, 30.0)], 0.0);
+fn sixty_one_db_is_refused() {
+    assert!(effects::validate(geq(), &settings(0, &[(1, -60.0)], 0.0)).is_ok());
+    let p = settings(0, &[(1, 61.0)], 0.0);
     assert!(effects::validate(geq(), &p).is_err());
     let tmp = TempDir::new("refuse");
     let d = doc(&tmp.0, &[sine(1000.0, 1000)]);

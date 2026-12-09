@@ -8169,6 +8169,7 @@ impl WaveApp {
     /// Draw the effect dialog, if up, and carry out its answer.
     fn effect_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.effect_dialog.as_mut() else { return };
+        dialog.io_channels = self.doc.as_ref().map_or(2, |d| d.channels());
         match dialog.show(ctx, self.rack.preset_store()) {
             Some(Answer::Preview) => {
                 if let Err(why) = self.start_preview() {
@@ -8194,6 +8195,9 @@ impl WaveApp {
             let changed = dialog.take_changed_values();
             if let (Some(values), Some(preview)) = (changed, self.effect_preview.as_ref()) {
                 preview.set_params(values);
+            }
+            if let (Some(power), Some(preview)) = (dialog.take_changed_power(), self.effect_preview.as_ref()) {
+                preview.set_bypass(!power);
             }
         }
         // The preview loops while the dialog is up.
@@ -8254,6 +8258,9 @@ impl WaveApp {
         if let Err(why) = self.player.set_monitor(Some((preview.ring(), doc.sample_rate()))) {
             preview.stop();
             return Err(why);
+        }
+        if !dialog.power() {
+            preview.set_bypass(true);
         }
         self.effect_preview = Some(preview);
         Ok(true)

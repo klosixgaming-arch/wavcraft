@@ -137,7 +137,8 @@ fn deesser_multiband_matches_the_shared_plugin() {
     let tmp = TempDir::new("deess-mono");
     let x = mixed_tone(40_000);
     let d = doc(&tmp.0, std::slice::from_ref(&x));
-    let got = run("deesser", "frequency_hz=6000 threshold_db=-30 amount_db=10", &d);
+    // Bandwidth 0 puts the band edge on the frequency, as the shared plugin takes it.
+    let got = run("deesser", "frequency_hz=6000 bandwidth_hz=0 threshold_db=-30 amount_db=10", &d);
     let want = plugin_reference(std::slice::from_ref(&x));
     let worst = max_diff(&got[0], &want[0]);
     assert!(worst < TOL, "DeEsser differs from the shared plugin by {worst}");
@@ -151,7 +152,8 @@ fn deesser_multiband_matches_the_shared_plugin_on_two_channels() {
     let left = mixed_tone(40_000);
     let right: Vec<f32> = left.iter().map(|s| s * 0.5).collect();
     let d = doc(&tmp.0, &[left.clone(), right.clone()]);
-    let got = run("deesser", "frequency_hz=6000 threshold_db=-30 amount_db=10", &d);
+    // Bandwidth 0 puts the band edge on the frequency, as the shared plugin takes it.
+    let got = run("deesser", "frequency_hz=6000 bandwidth_hz=0 threshold_db=-30 amount_db=10", &d);
     let want = plugin_reference(&[left, right]);
     assert_eq!(got.len(), 2, "the de-esser gave the wrong channel count");
     for (c, (g, w)) in got.iter().zip(&want).enumerate() {

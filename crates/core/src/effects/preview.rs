@@ -24,6 +24,9 @@ pub struct Preview<'a> {
     run: Option<Box<dyn Run>>,
     /// The next frame to read, always inside `range`.
     cursor: u64,
+    /// The dialog's power button is off: the selection plays dry (the effect's run still turns
+    /// over, so switching back is seamless).
+    bypass: bool,
 }
 
 impl<'a> Preview<'a> {
@@ -39,7 +42,7 @@ impl<'a> Preview<'a> {
         }
         let active = channels.active(doc.channel_count());
         let cursor = range.start;
-        let mut preview = Preview { effect, doc, params, range, active, run: None, cursor };
+        let mut preview = Preview { effect, doc, params, range, active, run: None, cursor, bypass: false };
         preview.begin_run()?;
         Ok(preview)
     }
@@ -96,6 +99,11 @@ impl<'a> Preview<'a> {
                 Some(run) => run.process(at, &input_refs, &mut out_refs)?,
                 None => self.effect.process(&self.params, at, &input_refs, &mut out_refs)?,
             }
+            if self.bypass {
+                for (o, i) in out_refs.iter_mut().zip(&input_refs) {
+                    o.copy_from_slice(i);
+                }
+            }
             self.cursor += seg as u64;
             done += seg;
         }
@@ -109,6 +117,11 @@ impl<'a> Preview<'a> {
         self.params = params;
         self.run = run;
         Ok(())
+    }
+
+    /// The effect dialog's power button: off plays the selection dry.
+    pub fn set_bypass(&mut self, bypass: bool) {
+        self.bypass = bypass;
     }
 
     /// The run context for a fresh loop pass.

@@ -1,11 +1,17 @@
-//! The generic effect dialog (f14, B006): draws any effect's parameters from its
-//! [`ParamDesc`] list, with OK and Cancel. It only edits the values; the app applies them.
+//! The effect dialog (f14, B006), after Audition 2025's "Effect - <name>" windows: the Presets
+//! row with each effect's factory presets ([`wavcraft_core::effects::factory_presets`]), the
+//! body ([`crate::effect_bodies`]: Audition's layout where it is known, else every setting as a
+//! labelled slider), and Power, Preview, Apply and Close ([`crate::effect_frame`]). Normalize is
+//! Audition's small process dialog; the Parametric Equalizer has its own window
+//! ([`crate::parametric_eq_ui`]). It only edits the values; the app applies them.
 
 use egui::{Align2, Key, vec2};
 use wavcraft_core::effects::{self, Effect, ParamDesc, ParamKind};
 use wavcraft_core::generate;
 use wavcraft_core::presets::Presets;
 
+use crate::effect_bodies::{self, BodyState};
+use crate::effect_frame::{self, FrameState};
 use crate::parametric_eq_ui::{self, PeqPresetAction, PeqUiState};
 
 /// What the user did with the dialog this frame.
@@ -45,6 +51,13 @@ pub struct EffectDialog {
     note: String,
     /// UI-only state for the custom Parametric Equalizer dialog.
     peq_ui: PeqUiState,
+    /// The Audition frame's state (preset shown, favourite, Power) and the body's (tabs).
+    frame: FrameState,
+    body: BodyState,
+    /// The Power state last reported through [`EffectDialog::take_changed_power`].
+    power_sent: bool,
+    /// The file's channel count, for the In/Out line; the app sets it each frame.
+    pub io_channels: usize,
 }
 
 /// A click in the Presets menu, run after the window is drawn.
@@ -61,7 +74,10 @@ impl EffectDialog {
     /// defaults.
     pub fn new(index: u16, values: Option<Vec<f64>>) -> Option<EffectDialog> {
         let effect = effects::all().get(usize::from(index))?;
-        let values = values.filter(|v| effects::validate(*effect, v).is_ok()).unwrap_or_else(|| effects::Params::defaults(*effect));
+        let values = values
+            .map(|v| fill_missing(*effect, v))
+            .filter(|v| effects::validate(*effect, v).is_ok())
+            .unwrap_or_else(|| effects::Params::defaults(*effect));
         Some(EffectDialog {
             index,
             sent: values.clone(),
@@ -73,6 +89,10 @@ impl EffectDialog {
             preset_name: String::new(),
             note: String::new(),
             peq_ui: PeqUiState::default(),
+            frame: FrameState::default(),
+            body: BodyState::default(),
+            power_sent: true,
+            io_channels: 2,
         })
     }
 
@@ -91,6 +111,10 @@ impl EffectDialog {
             preset_name: String::new(),
             note: String::new(),
             peq_ui: PeqUiState::default(),
+            frame: FrameState::default(),
+            body: BodyState::default(),
+            power_sent: true,
+            io_channels: 2,
         })
     }
 
@@ -120,7 +144,22 @@ impl EffectDialog {
     /// Whether the dialog offers the live Preview button. Every effect does; a generator keeps
     /// its own one-shot Preview button instead.
     pub fn offers_preview(&self) -> bool {
-        !self.generator
+        !self.generator && self.id() != "normalize"
+    }
+
+    /// The Power button's state when it changed since last asked: off plays the live preview
+    /// dry, as Audition's power button does.
+    pub fn take_changed_power(&mut self) -> Option<bool> {
+        if self.frame.power == self.power_sent {
+            return None;
+        }
+        self.power_sent = self.frame.power;
+        Some(self.power_sent)
+    }
+
+    /// Whether the Power button is on.
+    pub fn power(&self) -> bool {
+        self.frame.power
     }
 
     /// The values to send to the preview worker, when they differ from those last sent. Returns
@@ -173,7 +212,10 @@ impl EffectDialog {
             self.note = NO_PRESET_FOLDER.to_string();
             return;
         };
-        let loaded = presets.load_effect(self.id(), name).and_then(|values| effects::validate(self.effect(), &values).map(|()| values));
+        let loaded = presets
+            .load_effect(self.id(), name)
+            .map(|v| fill_missing(self.effect(), v))
+            .and_then(|values| effects::validate(self.effect(), &values).map(|()| values));
         self.note = match loaded {
             Ok(values) => {
                 self.values = values;
@@ -231,6 +273,9 @@ impl EffectDialog {
                 }
             }
             return answer;
+        }
+        if !self.generator {
+            return self.show_audition(ctx, presets);
         }
         let (title, descs) = (self.name(), self.descs());
         let id = self.id();
@@ -311,6 +356,83 @@ impl EffectDialog {
     }
 }
 
+impl EffectDialog {
+    /// Every effect but the Parametric Equalizer: Audition's frame around the effect's body.
+    fn show_audition(&mut self, ctx: &egui::Context, presets: Option<&Presets>) -> Option<Answer> {
+        let id = self.id();
+        let normalize = id == "normalize";
+        let title =
+            if normalize { "Normalize".to_string() } else { format!("Effect - {}", effect_bodies::audition_title(id, self.name(), &self.values)) };
+        let descs = self.descs();
+        let offers_preview = self.offers_preview();
+        let mut answer = None;
+        let mut preset_action = None;
+        let mut open = true;
+        egui::Window::new(title)
+            .id(egui::Id::new(("effect-dialog", id)))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                if normalize {
+                    effect_bodies::normalize(ui, &mut self.values);
+                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new("Close").min_size(vec2(effect_frame::VALUE_W + 12.0, 0.0))).clicked() {
+                            answer = Some(Answer::Cancel);
+                        }
+                        if ui.add(egui::Button::new("Apply").min_size(vec2(effect_frame::VALUE_W + 12.0, 0.0))).clicked() {
+                            answer = Some(Answer::Ok);
+                        }
+                    });
+                    return;
+                }
+                preset_action = effect_frame::presets_row(ui, id, &mut self.values, &mut self.frame, &mut self.preset_name, presets);
+                ui.separator();
+                effect_bodies::body(ui, id, descs, &mut self.values, &mut self.body, self.io_channels);
+                if id == "noise_reduction" {
+                    let print = wavcraft_core::noise::current();
+                    if crate::noise_reduction_ui::section(ui, &self.values, print.as_deref()) {
+                        answer = Some(Answer::SelectEntireFile);
+                    }
+                }
+                if let Some(a) = effect_frame::footer(ui, &mut self.frame, self.io_channels, offers_preview, self.preview_on) {
+                    answer = Some(a);
+                }
+                if !self.note.is_empty() {
+                    ui.label(egui::RichText::new(&self.note).small());
+                }
+            });
+        match preset_action {
+            Some(effect_frame::PresetAction::Save) => self.save_preset(presets),
+            Some(effect_frame::PresetAction::Load(name)) => self.load_preset(presets, &name),
+            Some(effect_frame::PresetAction::Delete(name)) => self.delete_preset(presets, &name),
+            None => {}
+        }
+        if !open && answer.is_none() {
+            answer = Some(Answer::Cancel);
+        }
+        if answer.is_none() && !ctx.egui_wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                answer = Some(Answer::Ok);
+            } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                answer = Some(Answer::Cancel);
+            }
+        }
+        answer
+    }
+}
+
+/// Settings saved before an effect gained a setting: the missing ones take their defaults.
+fn fill_missing(effect: &dyn Effect, mut values: Vec<f64>) -> Vec<f64> {
+    let descs = effect.parameters();
+    if values.len() < descs.len() {
+        values.extend(descs[values.len()..].iter().map(|d| d.default));
+    }
+    values
+}
+
 /// The control for one setting, by kind.
 fn control(ui: &mut egui::Ui, desc: &ParamDesc, value: &mut f64) {
     match desc.kind {
@@ -369,6 +491,23 @@ mod tests {
     }
 
     #[test]
+    fn settings_saved_before_a_new_setting_open_with_its_default() {
+        let i = effects::all().iter().position(|e| e.id() == "deesser").unwrap() as u16;
+        let d = EffectDialog::new(i, Some(vec![6000.0, -30.0, 10.0, 0.0])).unwrap();
+        assert_eq!(d.values, vec![6000.0, -30.0, 10.0, 0.0, 3000.0, 0.0]);
+    }
+
+    #[test]
+    fn power_changes_are_reported_once() {
+        let mut d = EffectDialog::new(gain_index(), None).unwrap();
+        assert_eq!(d.take_changed_power(), None);
+        d.frame.power = false;
+        assert_eq!(d.take_changed_power(), Some(false));
+        assert_eq!(d.take_changed_power(), None);
+        assert!(!d.power());
+    }
+
+    #[test]
     fn reset_restores_the_defaults() {
         let mut d = EffectDialog::new(gain_index(), Some(vec![-6.0])).unwrap();
         d.reset();
@@ -379,7 +518,8 @@ mod tests {
     fn e6_every_effect_dialog_offers_preview() {
         for i in 0..effects::all().len() {
             let d = EffectDialog::new(i as u16, None).unwrap();
-            assert!(d.offers_preview(), "effect {} (index {i}) should offer Preview", d.id());
+            // Audition's Normalize is a process effect: Apply and Close, no preview.
+            assert_eq!(d.offers_preview(), d.id() != "normalize", "effect {} (index {i})", d.id());
         }
         assert!(!EffectDialog::new_generator(0, None).unwrap().offers_preview());
     }

@@ -2,12 +2,13 @@
 //! (RBJ cookbook form), cascaded, with the filter memory of every channel carried from chunk to
 //! chunk by the [`Run`].
 //!
-//! Settings: `bands` (10, 20 or 30), `g01_db`..`g30_db`, `master_db`. Sliders beyond the chosen
+//! Settings: `bands` (10, 20 or 30), `g01_db`..`g30_db`, `range_db`, `master_db`. Sliders beyond the chosen
 //! band count are ignored (they keep their value, so switching to more bands brings them back).
 //! Neighbouring filters overlap, so the filter gains are fitted to make the combined response hit
 //! the slider values at the band centres. With every slider and the master at 0 no filter is
-//! left, so the audio comes out bit-identical. Bands at or above 0.45 times the sample rate are skipped too. There is no
-//! range option: every slider travels -24 to +24 dB.
+//! left, so the audio comes out bit-identical. Bands at or above 0.45 times the sample rate are skipped too. Sliders
+//! travel -60 to +60 dB and the master -50 to +50 dB; `range_db` is Audition's Range (the span
+//! the dialog's sliders show, 12 to 120 dB) and does not change the sound.
 
 use std::f64::consts::PI;
 use std::io;
@@ -38,11 +39,15 @@ const MAX_CENTRE: f64 = 0.45;
 
 macro_rules! gains {
     ($($id:literal $label:literal),*) => {
-        &[$(ParamDesc::db($id, $label, -24.0, 24.0, 0.0)),*]
+        &[$(ParamDesc::db($id, $label, -60.0, 60.0, 0.0)),*]
     };
 }
 
-static PARAMS: [ParamDesc; 32] = {
+/// Index of the master gain, and of Audition's Range (the sliders' span in the dialog).
+pub const RANGE: usize = 31;
+pub const MASTER: usize = 32;
+
+static PARAMS: [ParamDesc; 33] = {
     const G: &[ParamDesc] = gains!(
         "g01_db" "Band 1", "g02_db" "Band 2", "g03_db" "Band 3", "g04_db" "Band 4", "g05_db" "Band 5", "g06_db" "Band 6",
         "g07_db" "Band 7", "g08_db" "Band 8", "g09_db" "Band 9", "g10_db" "Band 10", "g11_db" "Band 11", "g12_db" "Band 12",
@@ -50,8 +55,10 @@ static PARAMS: [ParamDesc; 32] = {
         "g19_db" "Band 19", "g20_db" "Band 20", "g21_db" "Band 21", "g22_db" "Band 22", "g23_db" "Band 23", "g24_db" "Band 24",
         "g25_db" "Band 25", "g26_db" "Band 26", "g27_db" "Band 27", "g28_db" "Band 28", "g29_db" "Band 29", "g30_db" "Band 30"
     );
-    let mut p = [ParamDesc::db("master_db", "Master", -24.0, 24.0, 0.0); 32];
+    // The master stays last, as before Range was added.
+    let mut p = [ParamDesc::db("master_db", "Gain", -50.0, 50.0, 0.0); 33];
     p[0] = ParamDesc::choice("bands", "Bands", &["10", "20", "30"], 0);
+    p[RANGE] = ParamDesc::db("range_db", "Range", 12.0, 120.0, 48.0);
     let mut i = 0;
     while i < 30 {
         p[i + 1] = G[i];
@@ -109,7 +116,7 @@ fn fit_gains(centres: &[f64], q: f64, targets: &[f64], rate: f64) -> Vec<f64> {
             (0..n).map(|i| (0..n).map(|j| if g[j] == 0.0 { 0.0 } else { response_db(&peaking(centres[j], q, g[j], rate), w[i]) }).sum()).collect();
         let resid: Vec<f64> = targets.iter().zip(&got).map(|(t, a)| t - a).collect();
         for (x, d) in g.iter_mut().zip(apply(&inv, &resid)) {
-            *x = (*x + d).clamp(-48.0, 48.0);
+            *x = (*x + d).clamp(-90.0, 90.0);
         }
     }
     g
@@ -178,7 +185,7 @@ impl Effect for GraphicEq {
         let targets: Vec<f64> = live.iter().map(|i| params[1 + i]).collect();
         let fitted = fit_gains(&live.iter().map(|i| centres[*i]).collect::<Vec<_>>(), q, &targets, rate);
         let stages: Vec<Coef> = live.iter().zip(&fitted).filter(|(_, g)| g.abs() > 1e-9).map(|(i, g)| peaking(centres[*i], q, *g, rate)).collect();
-        let master = params[31];
+        let master = params[MASTER];
         Ok(Some(Box::new(EqRun { state: vec![vec![State::default(); stages.len()]; ctx.channels.len()], stages, master: 10f64.powf(master / 20.0) })))
     }
     fn process(&self, _params: &[f64], _first_frame: u64, _input: &[&[f32]], _output: &mut [&mut [f32]]) -> io::Result<()> {
